@@ -790,23 +790,38 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         memo[id(self)] = clone
         return clone
 
-    def _resolve_db_path(self, hermes_home: str = "") -> Path:
-        """Resolve the SQLite path for the active Hermes profile/home.
+    @staticmethod
+    def _resolve_symlinked_parent(path: Path) -> Path:
+        """Return ``path`` with a symlinked parent resolved, else unchanged.
 
-        The path is resolved before it reaches storage binding. ``sqlite_util``
-        refuses any SQLite artifact whose *parent* is not a regular directory
-        (``os.stat(parent, follow_symlinks=False)``), which is correct for
-        hostile paths but also rejects an ordinary deployment where the profile
-        directory is a symlink to another volume. Resolving here keeps the
-        hardening intact — the artifacts themselves are still validated, mode
-        checked, and link-count checked — while ensuring the directory whose
-        identity is verified is the real one and not the link.
+        ``sqlite_util`` validates the parent directory with
+        ``os.stat(parent, follow_symlinks=False)``, so a parent that is itself a
+        symlink reads as "not a regular directory" and binding is refused before
+        any connection opens. That is the ordinary shape of a deployment where
+        the profile directory lives on another volume.
+
+        Only the immediate parent is considered, matching the guard's own
+        semantics (``follow_symlinks=False`` applies to the final component
+        only). Paths whose parent is a real directory are returned untouched, so
+        callers keep the spelling they supplied.
         """
+        try:
+            parent = path.parent
+            if parent.is_symlink():
+                return parent.resolve() / path.name
+        except OSError:  # pragma: no cover - defensive
+            pass
+        return path
+
+    def _resolve_db_path(self, hermes_home: str = "") -> Path:
+        """Resolve the SQLite path for the active Hermes profile/home."""
         if self._config.database_path:
-            return Path(self._config.database_path).expanduser().resolve()
+            return self._resolve_symlinked_parent(
+                Path(self._config.database_path).expanduser()
+            )
         if hermes_home:
-            return (Path(hermes_home) / "lcm.db").resolve()
-        return (Path.home() / ".hermes" / "lcm.db").resolve()
+            return self._resolve_symlinked_parent(Path(hermes_home) / "lcm.db")
+        return self._resolve_symlinked_parent(Path.home() / ".hermes" / "lcm.db")
 
     def _bind_storage(self, db_path: str | Path, hermes_home: str = "") -> None:
         """Bind store/DAG/lifecycle helpers to one SQLite database."""
