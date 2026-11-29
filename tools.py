@@ -2491,6 +2491,12 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
     current_session_id = engine.current_session_id
     has_current_session = bool(current_session_id)
     results: list[Dict[str, Any]] = []
+    # A search failure must never be reported as an empty result set. An empty
+    # list is a factual claim ("nothing matched"); a failed query is not. When
+    # the store or DAG handle is unbound, or the query raises for any reason,
+    # the caller has to be told, or the tool degrades into a silent memory hole
+    # that reads as "no matches" to the agent using it.
+    search_errors: list[str] = []
 
     if content_scope in {"history", "both"}:
         try:
@@ -2515,6 +2521,7 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
                 )
         except Exception as exc:
             logger.warning("Message search failed: %s", exc)
+            search_errors.append(f"message search failed: {exc}")
 
     # Summary-node search is intentionally current-session only. Cross-session
     # DAG expansion is deferred; returning summary hits without an expansion
@@ -2534,6 +2541,7 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
                 results.append(_shape_summary_hit(node))
         except Exception as exc:
             logger.warning("Node search failed: %s", exc)
+            search_errors.append(f"node search failed: {exc}")
 
     externalized_scan: dict[str, Any] | None = None
     externalized_results_omitted = False
@@ -2759,6 +2767,17 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
         response["summary_results_omitted"] = True
     if externalized_results_omitted:
         response["externalized_results_omitted"] = True
+    # Never let a failed query masquerade as "nothing matched". If every search
+    # arm that ran raised, the answer is an error, not an empty result set —
+    # otherwise the caller reads total_results=0 as a factual memory answer.
+    if search_errors:
+        response["search_errors"] = search_errors
+        if not results:
+            response["degraded"] = True
+            response["error"] = (
+                "Search backend unavailable: " + "; ".join(search_errors)
+            )
+            response["error_kind"] = "search_backend_unavailable"
     if session_scope == "session":
         response["session_id"] = explicit_session_id
     if requested_limit > limit_cap:

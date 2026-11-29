@@ -791,12 +791,22 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         return clone
 
     def _resolve_db_path(self, hermes_home: str = "") -> Path:
-        """Resolve the SQLite path for the active Hermes profile/home."""
+        """Resolve the SQLite path for the active Hermes profile/home.
+
+        The path is resolved before it reaches storage binding. ``sqlite_util``
+        refuses any SQLite artifact whose *parent* is not a regular directory
+        (``os.stat(parent, follow_symlinks=False)``), which is correct for
+        hostile paths but also rejects an ordinary deployment where the profile
+        directory is a symlink to another volume. Resolving here keeps the
+        hardening intact — the artifacts themselves are still validated, mode
+        checked, and link-count checked — while ensuring the directory whose
+        identity is verified is the real one and not the link.
+        """
         if self._config.database_path:
-            return Path(self._config.database_path)
+            return Path(self._config.database_path).expanduser().resolve()
         if hermes_home:
-            return Path(hermes_home) / "lcm.db"
-        return Path.home() / ".hermes" / "lcm.db"
+            return (Path(hermes_home) / "lcm.db").resolve()
+        return (Path.home() / ".hermes" / "lcm.db").resolve()
 
     def _bind_storage(self, db_path: str | Path, hermes_home: str = "") -> None:
         """Bind store/DAG/lifecycle helpers to one SQLite database."""
