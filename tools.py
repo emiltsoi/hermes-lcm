@@ -6744,6 +6744,40 @@ def lcm_doctor(args: Dict[str, Any], **kwargs) -> str:
             "detail": str(e),
         })
 
+    # A lane whose CLONE was refused runs on the built-in compressor with no LCM
+    # memory at all. That failure previously produced exactly one host WARNING
+    # and nothing in LCM's own diagnostics, so a seat could look healthy while
+    # several of its lanes had no memory engine. Surface it here and in
+    # lcm_status.
+    try:
+        from .engine import CLONE_REFUSAL_LEDGER
+
+        refusal = CLONE_REFUSAL_LEDGER.snapshot()
+        checks.append({
+            "check": "agent_runtime_clone",
+            "status": "fail" if refusal["degraded"] else "pass",
+            "detail": (
+                {
+                    "refused_lane_count": refusal["refused_lane_count"],
+                    "last_error_kind": refusal["last_error_kind"],
+                    "last_error": refusal["last_error"],
+                    "last_refused_at": refusal["last_refused_at"],
+                    "impact": (
+                        "lane(s) fell back to the built-in compressor and had no "
+                        "LCM memory for their lifetime"
+                    ),
+                }
+                if refusal["degraded"]
+                else "every agent runtime acquired a shared LCM storage bundle"
+            ),
+        })
+    except Exception as e:
+        checks.append({
+            "check": "agent_runtime_clone",
+            "status": "warn",
+            "detail": str(e),
+        })
+
     try:
         protection = sensitive_pattern_status(engine._config)
         protection_status = "pass"

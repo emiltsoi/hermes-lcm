@@ -140,6 +140,10 @@ from .sqlite_util import (
     _temporary_sqlite_busy_timeout,
 )
 from .store import MessageStore, _normalize_observed_at
+from .storage_prepare_cache import (
+    ensure_prepared_once,
+    is_prepared as database_is_prepared,
+)
 from .tokens import count_message_tokens, count_messages_tokens, count_tokens
 from . import tools as lcm_tools
 
@@ -454,6 +458,58 @@ class _RollupMaintenanceScheduler:
 
 _ROLLUP_MAINTENANCE_SCHEDULER = _RollupMaintenanceScheduler()
 
+
+class _CloneRefusalLedger:
+    """Process-wide record of lanes that failed to get an LCM runtime.
+
+    A refused ``clone_for_agent()`` is the worst failure mode this plugin has:
+    the host catches the exception, logs one WARNING, and the lane silently
+    runs on the built-in compressor with NO LCM memory for the rest of its
+    life. Nothing in LCM's own surfaces showed that — ``lcm_status`` on a
+    working lane looked perfectly healthy while sibling lanes had no memory
+    engine at all.
+
+    The ledger is process-wide rather than per-engine because clone refusal is
+    a property of the process, and because the engine that must report it is
+    the prototype, not the lane that was refused. It mirrors the
+    ``error_kind='search_backend_unavailable'`` precedent on ``lcm_grep``: a
+    degraded backend must never be indistinguishable from a healthy one.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._count = 0
+        self._last_error = ""
+        self._last_error_kind = ""
+        self._last_at = 0.0
+
+    def record(self, exc: BaseException) -> None:
+        with self._lock:
+            self._count += 1
+            self._last_error = str(exc)
+            self._last_error_kind = type(exc).__name__
+            self._last_at = time.time()
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "refused_lane_count": self._count,
+                "last_error": self._last_error,
+                "last_error_kind": self._last_error_kind,
+                "last_refused_at": self._last_at,
+                "degraded": self._count > 0,
+            }
+
+    def reset(self) -> None:
+        with self._lock:
+            self._count = 0
+            self._last_error = ""
+            self._last_error_kind = ""
+            self._last_at = 0.0
+
+
+CLONE_REFUSAL_LEDGER = _CloneRefusalLedger()
+
 _SESSION_END_BUSY_TIMEOUT_MS = 50
 _CODEX_GPT55_COMPACTION_THRESHOLD = 0.85
 _TOTAL_COMPACTIONS_SCOPE = "current_conversation"
@@ -744,7 +800,35 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         but gets independent session/cursor/lifecycle runtime state. Runtime
         model and context-window metadata is copied so the clone is immediately
         budget-aware even before a compatible Hermes host calls update_model().
+
+        Cloning is cheap: the clone's first open of the database skips the
+        one-time preparation this process already performed
+        (``storage_prepare_cache``). It also keeps its own connection, which is
+        deliberate — see that module for the two connection-sharing designs
+        that were measured and rejected.
+
+        Failure is loud. The host's reaction to an exception here is a single
+        WARNING and a silent downgrade to the built-in compressor, which costs
+        the lane its memory engine for the rest of its life. So this method
+        logs at ERROR with a traceback and records the refusal in
+        ``CLONE_REFUSAL_LEDGER`` (surfaced by ``lcm_status`` and
+        ``lcm_doctor``) before re-raising.
         """
+        try:
+            return self._clone_for_agent_unchecked()
+        except Exception as exc:
+            CLONE_REFUSAL_LEDGER.record(exc)
+            logger.error(
+                "LCM could not build a per-agent runtime; this lane is running "
+                "WITHOUT LCM memory because the host falls back to the built-in "
+                "compressor: %s: %s",
+                type(exc).__name__,
+                exc,
+                exc_info=True,
+            )
+            raise
+
+    def _clone_for_agent_unchecked(self) -> "LCMEngine":
         clone = type(self)(
             config=copy.deepcopy(self._config),
             hermes_home=self._hermes_home,
@@ -783,8 +867,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         AIAgent instances. A default object deepcopy walks into MessageStore,
         SummaryDAG, and LifecycleStateStore sqlite3.Connection handles, which
         cannot be pickled. LCM already exposes clone_for_agent() as the safe
-        boundary: share durable configuration/database path, but allocate fresh
-        per-agent runtime/storage helper objects.
+        boundary: every clone opens its own connections to the same database
+        path, but skips the one-time preparation this process already did.
         """
         clone = self.clone_for_agent()
         memo[id(self)] = clone
@@ -832,6 +916,11 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 db_path,
                 ingest_protection_config=self._config,
                 hermes_home=hermes_home,
+                # Every lane opening this database in this process reuses the
+                # preparation the first open already did. Full-table backfills,
+                # migrations and FTS structural counts do not change between
+                # lanes; re-running them cost ~2.5s per lane on a large store.
+                skip_prepare=database_is_prepared(db_path),
             )
             self._dag = SummaryDAG(db_path)
             if self._config.temporal_rollups_enabled:
@@ -869,6 +958,10 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         except Exception:
             self._close_storage()
             raise
+        # This process now has a fully prepared handle on this database: schema
+        # created, migrations applied, FTS triggers installed, ``ingested_at``
+        # backfilled. Later lanes can open without repeating any of it.
+        ensure_prepared_once(db_path, lambda: None)
 
     def _close_storage(self) -> None:
         """Best-effort close of currently bound SQLite helpers."""
@@ -4192,6 +4285,11 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         status["total_compactions_scope"] = _TOTAL_COMPACTIONS_SCOPE
         status["engine"] = "lcm"
         status["runtime_identity"] = self.get_runtime_identity()
+        # A lane refused its LCM runtime runs on the built-in compressor with no
+        # LCM memory at all, while every OTHER lane's status looks healthy. Keep
+        # the process-wide refusal count in this engine's status so a degraded
+        # seat is visible from the seat itself.
+        status["clone_refusals"] = CLONE_REFUSAL_LEDGER.snapshot()
         status["ingest_protection"] = sensitive_pattern_status(self._config)
         try:
             status["source_lineage"] = self._store.get_source_stats(session_id or None)

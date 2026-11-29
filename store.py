@@ -327,10 +327,10 @@ def build_message_fts_spec() -> ExternalContentFtsSpec:
 class MessageStore:
     """SQLite-backed immutable message store."""
 
-    def __init__(self, db_path: str | Path, *, ingest_protection_config=None, hermes_home: str = ""):
+    def __init__(self, db_path: str | Path, *, ingest_protection_config=None, hermes_home: str = "", skip_prepare: bool = False):
         self.db_path = Path(db_path)
         self._is_memory_database = str(self.db_path) == ":memory:"
-        if not self._is_memory_database:
+        if not self._is_memory_database and not skip_prepare:
             _prepare_private_sqlite_storage(self.db_path)
         self._ingest_protection_config = ingest_protection_config or LCMConfig(database_path=str(self.db_path))
         self._hermes_home = hermes_home or str(self.db_path.parent)
@@ -352,14 +352,26 @@ class MessageStore:
         # change semantics for single-threaded callers and adds only a single
         # uncontended ``RLock.acquire``/``release`` pair per operation.
         self._write_lock = threading.RLock()
-        self._init_db()
+        self._init_db(skip_prepare=skip_prepare)
 
-    def _init_db(self):
+    def _init_db(self, *, skip_prepare: bool = False):
         self._conn = sqlite3.connect(str(self.db_path), timeout=5.0, check_same_thread=False)
         refuse_schema_version_too_new(self._conn)
         configure_connection(self._conn)
         if not self._is_memory_database:
-            _restrict_existing_sqlite_artifacts(self.db_path)
+            # ``skip_prepare`` is set only when this process already prepared
+            # this exact database file (see ``storage_prepare_cache``). The
+            # permission tightening is idempotent but not free: it opens and
+            # fchmods the database plus every sidecar, which is exactly the
+            # per-lane cost this fast path exists to avoid.
+            if not skip_prepare:
+                _restrict_existing_sqlite_artifacts(self.db_path)
+        if skip_prepare and not self._is_memory_database:
+            # Schema, migrations, FTS triggers, column backfill and the
+            # full-table ``ingested_at`` UPDATE already ran for this file in
+            # this process. Reissuing them re-scans ``messages`` (measured
+            # ~2.5s on an 811k-row store) to change nothing.
+            return
         self._conn.executescript("""
             CREATE TABLE IF NOT EXISTS messages (
                 store_id INTEGER PRIMARY KEY AUTOINCREMENT,
