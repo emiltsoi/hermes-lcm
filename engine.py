@@ -816,9 +816,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
     def _resolve_db_path(self, hermes_home: str = "") -> Path:
         """Resolve the SQLite path for the active Hermes profile/home."""
         if self._config.database_path:
-            return self._resolve_symlinked_parent(
-                Path(self._config.database_path).expanduser()
-            )
+            return self._resolve_symlinked_parent(Path(self._config.database_path))
         if hermes_home:
             return self._resolve_symlinked_parent(Path(hermes_home) / "lcm.db")
         return self._resolve_symlinked_parent(Path.home() / ".hermes" / "lcm.db")
