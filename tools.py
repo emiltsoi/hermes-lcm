@@ -6568,6 +6568,10 @@ def lcm_status(args: Dict[str, Any], **kwargs) -> str:
         "runtime_identity": runtime_identity,
         "lifecycle": lifecycle,
         "lifecycle_fragmentation": lifecycle_fragmentation,
+        # Process-wide clone-refusal ledger snapshot from get_status(): a lane whose
+        # LCM runtime was refused runs on the built-in compressor with no LCM memory,
+        # and this is the only way lcm_status can show it.
+        "clone_refusals": full_status.get("clone_refusals"),
     })
 
 

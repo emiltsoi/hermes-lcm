@@ -404,6 +404,44 @@ class CompactionMixin:
             self._last_compression_status = "error"
             self._last_compression_noop_reason = ""
             raise
+        finally:
+            # Runs for every outcome (noop, sanitize-only, success, error) so the
+            # host's attempt log always gets this attempt's real leaf-pass count.
+            self._publish_attempt_compression_telemetry()
+
+    def _publish_attempt_compression_telemetry(self) -> None:
+        """Publish this attempt's leaf-pass count on the host attempt-telemetry seam.
+
+        On the LCM runtime this engine IS ``agent.context_compressor``, and the
+        host's ``compress_context`` resets ``_compression_telemetry_seed`` before
+        dispatch, then copies ``_last_compression_telemetry`` into the per-attempt
+        log record when its ``attempt_id`` matches the seed's
+        (``agent/conversation_compression_telemetry.py``). Adopt the seed's id and
+        report the leaf passes actually run: without this, the engine path logs
+        the core default ``chunk_count=0`` and "N leaf passes" is
+        indistinguishable from "nothing happened".
+        """
+        try:
+            seed = getattr(self, "_compression_telemetry_seed", None)
+            seed = seed if isinstance(seed, dict) else {}
+            attempt_id = seed.get("attempt_id")
+            if not attempt_id:
+                # No host attempt is in flight (direct ``compress()`` callers such
+                # as benchmarks): publishing would attribute a count to an
+                # attempt we do not own.
+                return
+            leaf_passes = int(getattr(self, "_last_leaf_passes", 0) or 0)
+            telemetry = {
+                "attempt_id": attempt_id,
+                "method": "lcm_leaf" if leaf_passes else "none",
+                "chunking": leaf_passes > 0,
+                "chunk_count": leaf_passes,
+                "leaf_passes": leaf_passes,
+            }
+            self._active_compression_telemetry = telemetry
+            self._last_compression_telemetry = telemetry
+        except Exception:
+            logger.debug("LCM attempt telemetry publish failed", exc_info=True)
 
     def _compress_impl(self, messages: List[Dict[str, Any]],
                        current_tokens: int = None,
@@ -417,6 +455,9 @@ class CompactionMixin:
         4. Check if condensation is needed
         5. Assemble new active context: summaries + fresh tail
         """
+        # Reset before any early return so the attempt-telemetry publish never
+        # reports a previous attempt's pass count for this one.
+        self._last_leaf_passes = 0
         if not messages:
             self._last_compression_status = "noop"
             self._last_compression_noop_reason = "empty message list"
@@ -1044,6 +1085,9 @@ class CompactionMixin:
             self._pending_context_anchor_messages = None
         self.compression_count += 1
         self._last_compaction_duration_ms = (time.perf_counter() - _compress_started) * 1000.0
+        # Completed leaf passes for this attempt; the compress() wrapper publishes
+        # it to the host attempt telemetry (chunk_count / leaf_passes).
+        self._last_leaf_passes = leaf_passes
         logger.info(
             "LCM leaf compaction finished in %.1fms", self._last_compaction_duration_ms
         )
