@@ -56,6 +56,7 @@ from .sqlite_util import (
     _restrict_existing_sqlite_artifacts,
     _temporary_sqlite_busy_timeout,
 )
+from . import wal_guard
 from .tokens import count_message_tokens
 
 logger = logging.getLogger(__name__)
@@ -352,6 +353,12 @@ class MessageStore:
         # change semantics for single-threaded callers and adds only a single
         # uncontended ``RLock.acquire``/``release`` pair per operation.
         self._write_lock = threading.RLock()
+        # WAL-generation protection (incident 2026-11-30): the OFD lock record
+        # and the sidecar identities recorded at open. Both stay empty for
+        # in-memory databases and for a store whose init fails before arming;
+        # close() tolerates that (an unrecorded generation cannot be "lost").
+        self._wal_lock_guard: dict = {}
+        self._wal_sidecar_identity: dict = {}
         self._init_db(skip_prepare=skip_prepare)
 
     def _init_db(self, *, skip_prepare: bool = False):
@@ -361,9 +368,9 @@ class MessageStore:
         if not self._is_memory_database:
             # ``skip_prepare`` is set only when this process already prepared
             # this exact database file (see ``storage_prepare_cache``). The
-            # permission tightening is idempotent but not free: it opens and
-            # fchmods the database plus every sidecar, which is exactly the
-            # per-lane cost this fast path exists to avoid.
+            # permission tightening is idempotent; since the incident patch it
+            # also no longer opens existing artifacts at all (see sqlite_util),
+            # but skipping it still saves the per-lane stat/chmod pass.
             if not skip_prepare:
                 _restrict_existing_sqlite_artifacts(self.db_path)
         if skip_prepare and not self._is_memory_database:
@@ -371,6 +378,7 @@ class MessageStore:
             # full-table ``ingested_at`` UPDATE already ran for this file in
             # this process. Reissuing them re-scans ``messages`` (measured
             # ~2.5s on an 811k-row store) to change nothing.
+            self._arm_wal_guard()
             return
         self._conn.executescript("""
             CREATE TABLE IF NOT EXISTS messages (
@@ -409,6 +417,19 @@ class MessageStore:
         self._ensure_conversation_id_column()
         self._ensure_time_contract_columns()
         self._conn.commit()
+        self._arm_wal_guard()
+
+    def _arm_wal_guard(self) -> None:
+        """Record the WAL/SHM generation and pin its locks against stray closes.
+
+        The sidecars exist by the time this runs on every path: a full prepare
+        has just written the schema, and a skipped prepare only happens for a
+        database this process already prepared. Re-arming after a late-minted
+        sidecar is fill-in-once for identities and idempotent for the locks
+        (see wal_guard.arm)."""
+        if self._is_memory_database or self._conn is None:
+            return
+        wal_guard.arm(self.db_path, self._wal_lock_guard, self._wal_sidecar_identity)
 
     def _ensure_source_column(self) -> None:
         columns = {
@@ -1754,14 +1775,21 @@ class MessageStore:
     def close(self) -> None:
         conn = getattr(self, "_conn", None)
         if conn:
-            # Graceful shutdown hygiene: checkpoint committed WAL frames before
-            # releasing the connection.  This does not run on crash/kill, and
-            # PASSIVE can leave frames behind when another reader is active.
-            try:
-                conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
-            except sqlite3.Error:
-                pass  # best-effort only; don't let this mask the real close()
-            conn.close()
+            # Generation-aware close (incident 2026-11-30): the passive
+            # checkpoint runs only while the sidecar generation recorded at
+            # open is still live. On a retired generation that checkpoint is
+            # the corruption write — frames land under page numbers the live
+            # database has reassigned — so it is skipped and SQLite's own
+            # close-time checkpoint disabled instead. The OFD guard is
+            # released immediately before the close either way.
+            wal_guard.close_connection_guarded(
+                conn,
+                self.db_path,
+                held=getattr(self, "_wal_lock_guard", {}),
+                recorded=getattr(self, "_wal_sidecar_identity", {}),
+                log=logger,
+                owner="MessageStore",
+            )
             self._conn = None
 
     def __del__(self) -> None:  # pragma: no cover - defensive resource cleanup

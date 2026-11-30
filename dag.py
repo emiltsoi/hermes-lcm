@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
+from . import wal_guard
 from .db_bootstrap import (
     ExternalContentFtsSpec,
     add_column_if_missing,
@@ -165,6 +166,9 @@ class SummaryDAG:
         self.db_path = Path(db_path)
         self._conn: Optional[sqlite3.Connection] = None
         self._db_lock = threading.RLock()
+        # WAL-generation protection (incident 2026-11-30), see wal_guard.
+        self._wal_lock_guard: dict = {}
+        self._wal_sidecar_identity: dict = {}
         self._init_db()
 
     @property
@@ -217,6 +221,8 @@ class SummaryDAG:
         run_versioned_migrations(self._conn)
         self._ensure_source_window_columns()
         self._conn.commit()
+        if self._conn is not None:
+            wal_guard.arm(self.db_path, self._wal_lock_guard, self._wal_sidecar_identity)
 
     def _ensure_source_window_columns(self) -> None:
         columns = {
@@ -877,11 +883,17 @@ class SummaryDAG:
     def close(self) -> None:
         conn = getattr(self, "_conn", None)
         if conn:
-            try:
-                conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
-            except sqlite3.Error:
-                pass
-            conn.close()
+            # Generation-aware close (incident 2026-11-30): skip the close-time
+            # checkpoint on a retired WAL generation — it is the corruption
+            # write — and release the OFD lock guard just before closing.
+            wal_guard.close_connection_guarded(
+                conn,
+                self.db_path,
+                held=getattr(self, "_wal_lock_guard", {}),
+                recorded=getattr(self, "_wal_sidecar_identity", {}),
+                log=logger,
+                owner="SummaryDAG",
+            )
             self._conn = None
 
     def __del__(self) -> None:  # pragma: no cover - defensive resource cleanup

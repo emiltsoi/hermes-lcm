@@ -124,15 +124,29 @@ def configure_connection(conn: sqlite3.Connection) -> None:
                                              or cap growth while another
                                              connection holds an old WAL
                                              end mark.
-    - mmap_size=268435456 (256 MiB)        : memory-map reads so concurrent
-                                              readers cache WAL pages in RAM.
+    - mmap_size=0 (incident 2026-11-30)    : mmap disabled. The 256 MiB mapping
+                                              widened the blast radius of
+                                              WAL-generation divergence: reads
+                                              through a stale mapping can
+                              raise SIGBUS when the file is truncated or
+                              replaced underneath the process (upstream
+                              hermes-lcm #589 recommends reconsidering mmap
+                              on macOS/APFS; LCM-X #903 closed a SIGBUS
+                              corruption class by making it configurable).
+                              Measured on a warm 265 MB lcm-shaped store with
+                              the fleet runtime, mmap=0 costs ~1.18x on a
+                              full-table scan and ~1.08x on point reads —
+                              cheap insurance while the generation-split
+                              mechanism is being contained. Revisit upstream
+                              after the incident closes; if re-enabled, do it
+                              as a measured, configurable decision.
     """
     conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
     _execute_wal_conversion_with_lock_retry(conn)
     conn.execute("PRAGMA synchronous=FULL")
     conn.execute("PRAGMA wal_autocheckpoint=500")
     conn.execute("PRAGMA journal_size_limit=67108864")
-    conn.execute("PRAGMA mmap_size=268435456")
+    conn.execute("PRAGMA mmap_size=0")
 
 
 def _execute_wal_conversion_with_lock_retry(

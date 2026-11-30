@@ -19,6 +19,32 @@ from typing import Iterator, List
 
 
 _SQLITE_SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
+_PRIVATE_SQLITE_MODE = 0o600
+
+# Closing ANY descriptor for a file releases every POSIX advisory lock this
+# process holds on that inode — including the locks SQLite holds through
+# already-open connections (the WAL dead-man-switch). Tightening an artifact
+# through a regular open/fchmod/close descriptor therefore unlocks every live
+# connection in the process, and a sibling process can then take SQLite's
+# last-connection path at its own close, checkpoint, and unlink the live
+# -wal/-shm while this process keeps writing to the deleted generation. See
+# "POSIX advisory locks canceled by a separate thread doing close()" in
+# https://sqlite.org/howtocorrupt.html and upstream issue
+# stephenschoettler/hermes-lcm#588. Reproduced on macOS/APFS with the fleet
+# runtime in the 2026-11-30 incident study: one helper pass plus one foreign
+# close produced deleted sidecars, SQLITE_IOERR_SHORT_READ on fresh
+# connections, and a replacement zero-byte WAL generation.
+#
+# The tighten path below therefore never opens an existing artifact: chmod is
+# issued relative to the already-open directory descriptor with no-follow
+# semantics, which touches no lock-bearing descriptor at all. Only brand-new
+# files (O_CREAT|O_EXCL) are opened — a fresh inode cannot carry this
+# process's locks, so closing that descriptor is always safe.
+#
+# Platform note: Linux upstream PR #597 uses O_PATH + /proc/self/fd for the
+# same invariant. O_PATH does not exist on macOS, but os.chmod supports
+# dir_fd + follow_symlinks=False there (verified on the fleet runtime), which
+# is strictly lock-neutral on every platform.
 
 
 def _sqlite_artifact_error(path: Path, reason: str) -> OSError:
@@ -79,45 +105,65 @@ def _chmod_sqlite_artifact_at(
         expected = None
     if expected is not None:
         _validate_sqlite_artifact(path, expected)
+        if stat.S_IMODE(expected.st_mode) == _PRIVATE_SQLITE_MODE:
+            # Already private: opening and closing it would release this
+            # process's SQLite locks on the inode for no benefit. Steady state
+            # (every artifact the plugin or SQLite itself created) exits here,
+            # so a prepare/restrict pass over a live database opens nothing.
+            return True
 
-    flags = os.O_RDWR | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
-    flags |= getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
     if expected is None:
+        # Creation: O_CREAT|O_EXCL means only a brand-new inode is ever opened.
+        # No process can hold POSIX locks on an inode that did not exist a
+        # moment ago, so closing this descriptor cannot cancel anything.
+        flags = os.O_RDWR | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+        flags |= getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
         flags |= os.O_CREAT | os.O_EXCL
+        try:
+            fd = os.open(path.name, flags, _PRIVATE_SQLITE_MODE, dir_fd=directory_fd)
+        except FileExistsError:
+            return _chmod_sqlite_artifact_at(
+                path,
+                directory_fd=directory_fd,
+                create=False,
+            )
+        try:
+            opened = os.fstat(fd)
+            if not stat.S_ISREG(opened.st_mode):
+                raise _sqlite_artifact_error(path, "not a regular file")
+        finally:
+            os.close(fd)
+        return True
+
+    # Tighten an existing artifact WITHOUT opening it. os.chmod with
+    # dir_fd + follow_symlinks=False involves no descriptor on the artifact,
+    # so no POSIX lock this process holds on the inode can be cancelled.
+    # A symlink swapped in after the validation above is chmodded as a link
+    # (a no-op on the target) — never followed to an unrelated file; the
+    # post-chmod identity re-check below fails closed on any other swap.
     try:
-        fd = os.open(path.name, flags, 0o600, dir_fd=directory_fd)
-    except FileExistsError:
-        if expected is not None:
-            raise
-        return _chmod_sqlite_artifact_at(
-            path,
-            directory_fd=directory_fd,
-            create=False,
-        )
+        os.chmod(path.name, _PRIVATE_SQLITE_MODE, dir_fd=directory_fd, follow_symlinks=False)
     except FileNotFoundError:
         if not allow_sidecar_disappearance:
             raise
         _require_sqlite_artifact_absent(path, directory_fd=directory_fd)
         return False
+    except NotImplementedError:  # pragma: no cover - non-POSIX fallback
+        path.chmod(_PRIVATE_SQLITE_MODE)
     try:
-        opened = os.fstat(fd)
-        if not stat.S_ISREG(opened.st_mode):
-            raise _sqlite_artifact_error(path, "not a regular file")
-        if expected is not None and not _same_file_identity(expected, opened):
-            raise _sqlite_artifact_error(path, "directory entry changed while opening")
-        if opened.st_nlink == 0 and allow_sidecar_disappearance:
-            _require_sqlite_artifact_absent(path, directory_fd=directory_fd)
-            return False
-        _validate_sqlite_artifact(path, opened)
-        os.fchmod(fd, 0o600)
-        restricted = os.fstat(fd)
-        if restricted.st_nlink == 0 and allow_sidecar_disappearance:
-            _require_sqlite_artifact_absent(path, directory_fd=directory_fd)
-            return False
-        if restricted.st_nlink != 1:
-            raise _sqlite_artifact_error(path, "link count changed while restricting permissions")
-    finally:
-        os.close(fd)
+        restricted = os.stat(path.name, dir_fd=directory_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        if not allow_sidecar_disappearance:
+            raise
+        _require_sqlite_artifact_absent(path, directory_fd=directory_fd)
+        return False
+    if not _same_file_identity(expected, restricted):
+        raise _sqlite_artifact_error(path, "directory entry changed while restricting permissions")
+    if restricted.st_nlink == 0 and allow_sidecar_disappearance:
+        _require_sqlite_artifact_absent(path, directory_fd=directory_fd)
+        return False
+    if restricted.st_nlink != 1:
+        raise _sqlite_artifact_error(path, "link count changed while restricting permissions")
     return True
 
 

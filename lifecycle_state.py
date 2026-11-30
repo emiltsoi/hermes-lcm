@@ -11,6 +11,7 @@ This is the smallest viable substrate for cross-turn/session lifecycle state:
 from __future__ import annotations
 
 import functools
+import logging
 import sqlite3
 import threading
 import time
@@ -18,6 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
+from . import wal_guard
 from .db_bootstrap import configure_connection, refuse_schema_version_too_new, run_versioned_migrations
 
 
@@ -53,6 +55,9 @@ class LifecycleState:
     updated_at: float
 
 
+logger = logging.getLogger(__name__)
+
+
 class LifecycleStateStore:
     def __init__(self, db_path: str | Path):
         self.db_path = Path(db_path)
@@ -63,6 +68,9 @@ class LifecycleStateStore:
         # Serialize read-modify-write flows so concurrent binds/frontier
         # advances cannot interleave and regress the checkpoint.
         self._lock = threading.RLock()
+        # WAL-generation protection (incident 2026-11-30), see wal_guard.
+        self._wal_lock_guard: dict = {}
+        self._wal_sidecar_identity: dict = {}
         self._init_db()
 
     def _init_db(self) -> None:
@@ -77,15 +85,23 @@ class LifecycleStateStore:
         self._conn.row_factory = sqlite3.Row
         run_versioned_migrations(self._conn)
         self._conn.commit()
+        if self._conn is not None:
+            wal_guard.arm(self.db_path, self._wal_lock_guard, self._wal_sidecar_identity)
 
     def close(self) -> None:
         conn = getattr(self, "_conn", None)
         if conn is not None:
-            try:
-                conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
-            except sqlite3.Error:
-                pass
-            conn.close()
+            # Generation-aware close (incident 2026-11-30): skip the close-time
+            # checkpoint on a retired WAL generation — it is the corruption
+            # write — and release the OFD lock guard just before closing.
+            wal_guard.close_connection_guarded(
+                conn,
+                self.db_path,
+                held=getattr(self, "_wal_lock_guard", {}),
+                recorded=getattr(self, "_wal_sidecar_identity", {}),
+                log=logger,
+                owner="LifecycleStateStore",
+            )
             self._conn = None
 
     def __del__(self) -> None:  # pragma: no cover - defensive resource cleanup
