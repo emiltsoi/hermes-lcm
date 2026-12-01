@@ -16,6 +16,7 @@ import time
 from typing import Any
 import uuid
 
+from . import wal_guard
 from .db_bootstrap import (
     check_external_content_fts_integrity,
     external_content_fts_needs_repair,
@@ -1136,7 +1137,12 @@ def _doctor_repair_schema_stamp_apply_text(engine) -> str:
             "note: schema-stamp apply aborted before any schema change",
         ])
 
-    conn = sqlite3.connect(str(db_path))
+    conn = wal_guard.connect(
+        str(db_path),
+        owner="SchemaStampRepair",
+        writable=True,
+        checkpoint_on_close=False,
+    )
     try:
         result = remediate_interim_schema_stamp(conn, apply=True)
     except sqlite3.Error as exc:

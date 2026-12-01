@@ -362,7 +362,15 @@ class MessageStore:
         self._init_db(skip_prepare=skip_prepare)
 
     def _init_db(self, *, skip_prepare: bool = False):
-        self._conn = sqlite3.connect(str(self.db_path), timeout=5.0, check_same_thread=False)
+        self._conn = wal_guard.connect(
+            str(self.db_path),
+            timeout=5.0,
+            check_same_thread=False,
+            owner="MessageStore",
+            log=logger,
+            writable=True,
+            checkpoint_on_close=True,
+        )
         refuse_schema_version_too_new(self._conn)
         configure_connection(self._conn)
         if not self._is_memory_database:
@@ -420,16 +428,22 @@ class MessageStore:
         self._arm_wal_guard()
 
     def _arm_wal_guard(self) -> None:
-        """Record the WAL/SHM generation and pin its locks against stray closes.
+        """Validate the connection's two-phase WAL guard after initialization.
 
-        The sidecars exist by the time this runs on every path: a full prepare
-        has just written the schema, and a skipped prepare only happens for a
-        database this process already prepared. Re-arming after a late-minted
-        sidecar is fill-in-once for identities and idempotent for the locks
-        (see wal_guard.arm)."""
+        The guarded connection performs its first attach/inspection before any
+        caller-controlled write. This end-of-init validation closes the exact
+        deterministic arm race independently of constructor shape: full prepare,
+        migration-heavy first open, or a bc5f9ce ``skip_prepare`` lane.
+        """
         if self._is_memory_database or self._conn is None:
             return
-        wal_guard.arm(self.db_path, self._wal_lock_guard, self._wal_sidecar_identity)
+        wal_guard.finish_initialization(self._conn, owner="MessageStore")
+        guard = getattr(self._conn, "_lcm_wal_guard", None)
+        if guard is not None:
+            # Compatibility/observability handles for the incident regression
+            # probes: these are the guard's live dicts, not stale copies.
+            self._wal_lock_guard = guard.held
+            self._wal_sidecar_identity = guard.recorded
 
     def _ensure_source_column(self) -> None:
         columns = {

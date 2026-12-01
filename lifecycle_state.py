@@ -74,11 +74,15 @@ class LifecycleStateStore:
         self._init_db()
 
     def _init_db(self) -> None:
-        self._conn = sqlite3.connect(
+        self._conn = wal_guard.connect(
             str(self.db_path),
             timeout=30.0,
             check_same_thread=False,
             isolation_level=None,
+            owner="LifecycleStateStore",
+            log=logger,
+            writable=True,
+            checkpoint_on_close=True,
         )
         refuse_schema_version_too_new(self._conn)
         configure_connection(self._conn)
@@ -86,7 +90,11 @@ class LifecycleStateStore:
         run_versioned_migrations(self._conn)
         self._conn.commit()
         if self._conn is not None:
-            wal_guard.arm(self.db_path, self._wal_lock_guard, self._wal_sidecar_identity)
+            wal_guard.finish_initialization(self._conn, owner="LifecycleStateStore")
+            guard = getattr(self._conn, "_lcm_wal_guard", None)
+            if guard is not None:
+                self._wal_lock_guard = guard.held
+                self._wal_sidecar_identity = guard.recorded
 
     def close(self) -> None:
         conn = getattr(self, "_conn", None)

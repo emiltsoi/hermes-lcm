@@ -131,6 +131,17 @@ def _chmod_sqlite_artifact_at(
             opened = os.fstat(fd)
             if not stat.S_ISREG(opened.st_mode):
                 raise _sqlite_artifact_error(path, "not a regular file")
+            # The mode argument to os.open is masked by the process umask.
+            # Closing this exact fd is lock-safe because O_CREAT|O_EXCL proves
+            # it is a brand-new inode: no SQLite connection could already hold
+            # POSIX locks on it.  Therefore force the private mode while the
+            # provably-new inode is still open rather than reopening by path.
+            if not hasattr(os, "fchmod"):
+                raise _sqlite_artifact_error(path, "fchmod is unavailable on this platform")
+            os.fchmod(fd, _PRIVATE_SQLITE_MODE)
+            tightened = os.fstat(fd)
+            if stat.S_IMODE(tightened.st_mode) != _PRIVATE_SQLITE_MODE:
+                raise _sqlite_artifact_error(path, "could not force private mode on new file")
         finally:
             os.close(fd)
         return True
@@ -148,8 +159,14 @@ def _chmod_sqlite_artifact_at(
             raise
         _require_sqlite_artifact_absent(path, directory_fd=directory_fd)
         return False
-    except NotImplementedError:  # pragma: no cover - non-POSIX fallback
-        path.chmod(_PRIVATE_SQLITE_MODE)
+    except NotImplementedError as exc:  # pragma: no cover - unsupported POSIX platform
+        # Never fall back to path.chmod(): that follows a swapped symlink and
+        # reopens the exact race this helper exists to prevent.  Unsupported
+        # platforms fail closed instead of silently weakening the wrong file.
+        raise _sqlite_artifact_error(
+            path,
+            "dir_fd/no-follow chmod is unsupported; refusing symlink-following fallback",
+        ) from exc
     try:
         restricted = os.stat(path.name, dir_fd=directory_fd, follow_symlinks=False)
     except FileNotFoundError:
@@ -169,16 +186,11 @@ def _chmod_sqlite_artifact_at(
 
 def _restrict_existing_sqlite_artifacts(db_path: Path) -> None:
     """Restrict verified, single-link SQLite files without following links."""
-    if os.name != "posix":  # pragma: no cover - Windows compatibility fallback
-        for artifact in (
+    if os.name != "posix":  # pragma: no cover - unsupported platform
+        raise _sqlite_artifact_error(
             db_path,
-            *(db_path.with_name(db_path.name + suffix) for suffix in _SQLITE_SIDECAR_SUFFIXES),
-        ):
-            try:
-                artifact.chmod(0o600)
-            except FileNotFoundError:
-                continue
-        return
+            "lock-neutral artifact restriction requires POSIX dir_fd/no-follow operations",
+        )
 
     directory_fd = _open_private_sqlite_directory(db_path)
     try:
@@ -200,18 +212,11 @@ def _restrict_existing_sqlite_artifacts(db_path: Path) -> None:
 
 def _prepare_private_sqlite_file(path: Path) -> None:
     """Create or tighten one SQLite file and its existing sidecars safely."""
-    if os.name != "posix":  # pragma: no cover - Windows compatibility fallback
-        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0)
-        fd = os.open(path, flags, 0o600)
-        try:
-            if hasattr(os, "fchmod"):
-                os.fchmod(fd, 0o600)
-            else:
-                path.chmod(0o600)
-        finally:
-            os.close(fd)
-        _restrict_existing_sqlite_artifacts(path)
-        return
+    if os.name != "posix":  # pragma: no cover - unsupported platform
+        raise _sqlite_artifact_error(
+            path,
+            "lock-neutral SQLite file preparation requires POSIX dir_fd/no-follow operations",
+        )
 
     directory_fd = _open_private_sqlite_directory(path)
     try:

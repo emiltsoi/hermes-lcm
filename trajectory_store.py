@@ -22,6 +22,7 @@ import time
 from typing import Any, Callable, Iterable, Protocol, Sequence
 from urllib.parse import quote, unquote
 
+from . import wal_guard
 from .db_bootstrap import (
     configure_connection,
     get_fts_shadow_table_names,
@@ -595,6 +596,8 @@ class TrajectoryStore:
             self._validate_existing_schema_version()
             self._init_schema()
             self._bind_identity()
+            if not self.read_only and getattr(self._conn, "_lcm_wal_guard", None) is not None:
+                wal_guard.finish_initialization(self._conn, owner="TrajectoryStore")
         except Exception:
             self._conn.close()
             self._conn = None  # type: ignore[assignment]
@@ -614,11 +617,14 @@ class TrajectoryStore:
             conn.execute("PRAGMA busy_timeout=30000")
         else:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
-            conn = sqlite3.connect(
+            conn = wal_guard.connect(
                 str(self.db_path),
                 timeout=5.0,
                 check_same_thread=False,
                 isolation_level=None,
+                owner="TrajectoryStore",
+                writable=True,
+                checkpoint_on_close=False,
             )
             refuse_schema_version_too_new(conn)
             configure_connection(conn)

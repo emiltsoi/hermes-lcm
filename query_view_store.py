@@ -21,6 +21,7 @@ import time
 from typing import Any, Iterator, Literal, NamedTuple, Sequence
 import uuid
 
+from . import wal_guard
 from .db_bootstrap import (
     configure_connection,
     mark_migration_step_complete,
@@ -535,8 +536,13 @@ class QueryViewStore:
     def __init__(self, db_path: str | Path):
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(
-            str(self.db_path), timeout=5.0, check_same_thread=False
+        self._conn = wal_guard.connect(
+            str(self.db_path),
+            timeout=5.0,
+            check_same_thread=False,
+            owner="QueryViewStore",
+            writable=True,
+            checkpoint_on_close=True,
         )
         self._write_lock = threading.RLock()
         try:
@@ -552,6 +558,8 @@ class QueryViewStore:
                 )
             mark_migration_step_complete(self._conn, QUERY_VIEW_MIGRATION_STEP)
             self._conn.commit()
+            if getattr(self._conn, "_lcm_wal_guard", None) is not None:
+                wal_guard.finish_initialization(self._conn, owner="QueryViewStore")
         except Exception as exc:
             self._conn.close()
             self._conn = None
@@ -1260,10 +1268,9 @@ class QueryViewStore:
         with self._write_lock:
             conn = getattr(self, "_conn", None)
             if conn is not None:
-                try:
-                    conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
-                except sqlite3.Error:
-                    pass
+                # The guarded connection owns the historical passive-checkpoint
+                # policy and skips it on a retired WAL generation.  Running the
+                # checkpoint here first would bypass that protection.
                 conn.close()
                 self._conn = None
 

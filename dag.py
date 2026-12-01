@@ -184,7 +184,15 @@ class SummaryDAG:
         return self._conn
 
     def _init_db(self):
-        self._conn = sqlite3.connect(str(self.db_path), timeout=5.0, check_same_thread=False)
+        self._conn = wal_guard.connect(
+            str(self.db_path),
+            timeout=5.0,
+            check_same_thread=False,
+            owner="SummaryDAG",
+            log=logger,
+            writable=True,
+            checkpoint_on_close=True,
+        )
         refuse_schema_version_too_new(self._conn)
         configure_connection(self._conn)
         self._conn.executescript("""
@@ -222,7 +230,11 @@ class SummaryDAG:
         self._ensure_source_window_columns()
         self._conn.commit()
         if self._conn is not None:
-            wal_guard.arm(self.db_path, self._wal_lock_guard, self._wal_sidecar_identity)
+            wal_guard.finish_initialization(self._conn, owner="SummaryDAG")
+            guard = getattr(self._conn, "_lcm_wal_guard", None)
+            if guard is not None:
+                self._wal_lock_guard = guard.held
+                self._wal_sidecar_identity = guard.recorded
 
     def _ensure_source_window_columns(self) -> None:
         columns = {

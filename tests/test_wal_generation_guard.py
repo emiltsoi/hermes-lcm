@@ -41,6 +41,37 @@ def _mkstore(db: Path):
     return store
 
 
+def _posix_lock_probe(path: Path, start: int, length: int) -> str:
+    """Foreign-process POSIX exclusive-lock probe: ``conflict`` or ``acquired``."""
+    script = r'''
+import fcntl, os, struct, sys
+path, start, length = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+if sys.platform == "darwin" or "bsd" in sys.platform:
+    flock = struct.pack("@qqihh", start, length, 0, fcntl.F_WRLCK, os.SEEK_SET)
+else:
+    flock = struct.pack("@hhqqi", fcntl.F_WRLCK, os.SEEK_SET, start, length, 0)
+fd = os.open(path, os.O_RDWR)
+try:
+    try:
+        fcntl.fcntl(fd, fcntl.F_SETLK, flock)
+        print("acquired")
+    except BlockingIOError:
+        print("conflict")
+    except OSError as exc:
+        print(f"error:{exc.errno}")
+finally:
+    os.close(fd)
+'''
+    out = subprocess.run(
+        [sys.executable, "-c", script, str(path), str(start), str(length)],
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert out.returncode == 0, out.stderr
+    return out.stdout.strip()
+
+
 def test_helpers_do_not_open_existing_artifacts(tmp_path, monkeypatch):
     """The tighten path must touch no descriptor on the artifact itself."""
     db = tmp_path / "lcm.db"
@@ -105,8 +136,9 @@ def test_true_last_close_still_ends_generation(tmp_path):
     db = tmp_path / "lcm.db"
     store = _mkstore(db)
     store.close()
-    # In-process last close already ends the generation when nothing else holds it.
-    assert not _wal_visible(db) or True  # tolerate foreign holders in shared test envs
+    # In-process last close must end the generation in this isolated tmp_path;
+    # a still-visible WAL means the guard wedged normal shutdown.
+    assert not _wal_visible(db)
     rows = sqlite3.connect(str(db)).execute("SELECT count(*) FROM messages").fetchone()[0]
     assert rows == 1
 
@@ -130,6 +162,38 @@ def test_generation_loss_close_skips_checkpoint(tmp_path):
     stranded = fresh.execute("SELECT count(*) FROM messages WHERE store_id >= 51").fetchone()[0]
     fresh.close()
     assert stranded == 0, "retired-generation frames were checkpointed into the live file"
+
+
+def test_generation_scan_does_not_drop_posix_locks(tmp_path):
+    """The own-fd scan itself must not reproduce the close-drops-locks primitive.
+
+    A dup()/close based scan is tempting for fd stability, but POSIX drops the
+    process's locks even when the closed descriptor is a duplicate.  This test
+    uses an unguarded SQLite connection so OFD locks cannot mask the result.
+    """
+    db = tmp_path / "lcm.db"
+    conn = sqlite3.connect(str(db), timeout=5.0)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("CREATE TABLE messages (store_id INTEGER PRIMARY KEY, content TEXT)")
+    conn.execute("INSERT INTO messages VALUES (1, 'x')")
+    conn.commit()
+    shm = db.with_name(db.name + "-shm")
+
+    assert _posix_lock_probe(db, wal_guard._SHARED_FIRST, wal_guard._SHARED_SIZE) == "conflict"
+    assert _posix_lock_probe(shm, wal_guard._SHM_DMS_BYTE, 1) == "conflict"
+    inspection = wal_guard.inspect_generation(db, lock=False)
+    assert inspection.scan_complete, inspection.scan_errors
+    assert _posix_lock_probe(db, wal_guard._SHARED_FIRST, wal_guard._SHARED_SIZE) == "conflict"
+    assert _posix_lock_probe(shm, wal_guard._SHM_DMS_BYTE, 1) == "conflict"
+
+    # Control: a real independent open/close still drops the POSIX locks.
+    fd = os.open(db, os.O_RDWR)
+    os.close(fd)
+    fd = os.open(shm, os.O_RDWR)
+    os.close(fd)
+    assert _posix_lock_probe(db, wal_guard._SHARED_FIRST, wal_guard._SHARED_SIZE) == "acquired"
+    assert _posix_lock_probe(shm, wal_guard._SHM_DMS_BYTE, 1) == "acquired"
+    conn.close()
 
 
 def test_lockguard_supported_on_this_runtime():

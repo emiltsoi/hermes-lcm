@@ -24,6 +24,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Iterator, Optional, Sequence
 
+from . import wal_guard
 from .config import LCMConfig
 from .db_bootstrap import (
     configure_connection,
@@ -373,11 +374,15 @@ class VectorStore:
         # data_version), defeating the cross-process cache invalidation. Write
         # atomicity is preserved via the explicit BEGIN IMMEDIATE in
         # _write_transaction.
-        self._conn = sqlite3.connect(
+        self._conn = wal_guard.connect(
             str(self.db_path),
             timeout=5.0,
             check_same_thread=False,
             isolation_level=None,
+            owner="VectorStore",
+            log=logger,
+            writable=True,
+            checkpoint_on_close=True,
         )
         refuse_schema_version_too_new(self._conn)
         configure_connection(self._conn)
@@ -385,6 +390,8 @@ class VectorStore:
         run_versioned_migrations(self._conn)
         self._ensure_embedding_schema()
         self._conn.commit()
+        if getattr(self._conn, "_lcm_wal_guard", None) is not None:
+            wal_guard.finish_initialization(self._conn, owner="VectorStore")
 
     def _ensure_embedding_schema(self) -> None:
         """Materialize (and verify) the opt-in embedding tables on VectorStore use.
@@ -2944,10 +2951,8 @@ class VectorStore:
     def close(self) -> None:
         conn = getattr(self, "_conn", None)
         if conn is not None:
-            try:
-                conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
-            except sqlite3.Error:
-                pass
+            # Guarded close applies the historical passive checkpoint only on a
+            # coherent generation; never pre-checkpoint ahead of that decision.
             conn.close()
             self._conn = None
         with self._cache_lock:

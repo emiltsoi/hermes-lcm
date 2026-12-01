@@ -15,6 +15,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterator, NamedTuple, Optional, Sequence
 
+from . import wal_guard
 from .db_bootstrap import (
     configure_connection,
     ensure_temporal_rollup_tables,
@@ -60,10 +61,14 @@ class RollupStore:
         self._init_db()
 
     def _init_db(self) -> None:
-        self._conn = sqlite3.connect(
+        self._conn = wal_guard.connect(
             str(self.db_path),
             timeout=5.0,
             check_same_thread=False,
+            owner="RollupStore",
+            log=logger,
+            writable=True,
+            checkpoint_on_close=True,
         )
         refuse_schema_version_too_new(self._conn)
         configure_connection(self._conn)
@@ -91,6 +96,8 @@ class RollupStore:
                 )
         mark_migration_step_complete(self._conn, "temporal_rollups_v1")
         self._conn.commit()
+        if getattr(self._conn, "_lcm_wal_guard", None) is not None:
+            wal_guard.finish_initialization(self._conn, owner="RollupStore")
 
     @contextmanager
     def _write_transaction(self) -> Iterator[None]:
@@ -834,10 +841,7 @@ class RollupStore:
     def close(self) -> None:
         conn = getattr(self, "_conn", None)
         if conn is not None:
-            try:
-                conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
-            except sqlite3.Error:
-                pass
+            # Guarded close owns the generation-aware checkpoint decision.
             conn.close()
             self._conn = None
 

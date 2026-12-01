@@ -19,6 +19,8 @@ import time
 from contextlib import contextmanager
 from typing import Iterable, Sequence
 
+from . import wal_guard
+
 logger = logging.getLogger(__name__)
 
 
@@ -147,6 +149,14 @@ def configure_connection(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA wal_autocheckpoint=500")
     conn.execute("PRAGMA journal_size_limit=67108864")
     conn.execute("PRAGMA mmap_size=0")
+    # Incident two-phase arming: converting to WAL is the first point at which
+    # a brand-new database can mint sidecars.  A guarded connection attaches
+    # and validates its exact descriptor generation here, before any DDL or
+    # migration write in the store constructor.  Unguarded connections (tests,
+    # scratch/in-memory DBs) simply lack the hook.
+    wal_guard_hook = getattr(conn, "wal_guard_after_configure", None)
+    if callable(wal_guard_hook):
+        wal_guard_hook()
 
 
 def _execute_wal_conversion_with_lock_retry(
@@ -2679,7 +2689,15 @@ def _run_background_integrity_scan(
     key = (db_path, spec.table_name)
     timeout = SQLITE_BUSY_TIMEOUT_MS / 1000.0
     try:
-        scan_conn = sqlite3.connect(db_path, timeout=timeout, check_same_thread=False)
+        scan_conn = wal_guard.connect(
+            db_path,
+            timeout=timeout,
+            check_same_thread=False,
+            owner=f"FTSIntegrityScan:{spec.table_name}",
+            log=logger,
+            writable=True,
+            checkpoint_on_close=False,
+        )
         try:
             scan_conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
             # Persist the scan-started stamp on this DB so a crash mid-scan is
@@ -2690,7 +2708,15 @@ def _run_background_integrity_scan(
         finally:
             scan_conn.close()
 
-        meta_conn = sqlite3.connect(db_path, timeout=timeout, check_same_thread=False)
+        meta_conn = wal_guard.connect(
+            db_path,
+            timeout=timeout,
+            check_same_thread=False,
+            owner=f"FTSIntegrityMeta:{spec.table_name}",
+            log=logger,
+            writable=True,
+            checkpoint_on_close=False,
+        )
         try:
             meta_conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
             status = result.get("status")
@@ -2718,14 +2744,28 @@ def _run_background_integrity_scan(
             "Background FTS integrity-check for '%s' failed", spec.table_name
         )
         try:
-            cleanup = sqlite3.connect(db_path, timeout=timeout, check_same_thread=False)
+            cleanup = wal_guard.connect(
+                db_path,
+                timeout=timeout,
+                check_same_thread=False,
+                owner=f"FTSIntegrityCleanup:{spec.table_name}",
+                log=logger,
+                writable=True,
+                checkpoint_on_close=False,
+            )
             try:
                 _clear_scan_started(cleanup, spec, expected=started_at)
                 cleanup.commit()
             finally:
                 cleanup.close()
-        except sqlite3.DatabaseError:
-            pass
+        except Exception as cleanup_exc:
+            # A generation-guard refusal is fail-closed cleanup, not a thread
+            # crash.  The original scan failure was already logged above.
+            logger.debug(
+                "Background FTS integrity cleanup for '%s' did not complete: %s",
+                spec.table_name,
+                cleanup_exc,
+            )
     finally:
         with _integrity_scan_lock:
             if _integrity_scan_threads.get(key) is threading.current_thread():
@@ -2766,8 +2806,14 @@ def _dispatch_background_integrity_scan(
         # just falls back to the thread's own stamp).
         claim_timeout = SQLITE_BUSY_TIMEOUT_MS / 1000.0
         try:
-            claim_conn = sqlite3.connect(
-                db_path, timeout=claim_timeout, check_same_thread=False
+            claim_conn = wal_guard.connect(
+                db_path,
+                timeout=claim_timeout,
+                check_same_thread=False,
+                owner=f"FTSIntegrityClaim:{spec.table_name}",
+                log=logger,
+                writable=True,
+                checkpoint_on_close=False,
             )
             try:
                 claim_conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")

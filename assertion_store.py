@@ -20,6 +20,7 @@ import time
 from typing import Any, Iterable, Sequence
 from urllib.parse import quote
 
+from . import wal_guard
 from .db_bootstrap import (
     ASSERTION_MIGRATION_STEP,
     configure_connection,
@@ -241,11 +242,14 @@ class AssertionStore:
             conn.execute("PRAGMA busy_timeout=30000")
         else:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
-            conn = sqlite3.connect(
+            conn = wal_guard.connect(
                 str(self.db_path),
                 timeout=5.0,
                 check_same_thread=False,
                 isolation_level=None,
+                owner="AssertionStore",
+                writable=True,
+                checkpoint_on_close=False,
             )
             refuse_schema_version_too_new(conn)
             configure_connection(conn)
@@ -280,6 +284,8 @@ class AssertionStore:
         if marker is None:
             mark_migration_step_complete(self._conn, ASSERTION_MIGRATION_STEP)
         self._conn.commit()
+        if getattr(self._conn, "_lcm_wal_guard", None) is not None:
+            wal_guard.finish_initialization(self._conn, owner="AssertionStore")
 
     @property
     def connection(self) -> sqlite3.Connection:
