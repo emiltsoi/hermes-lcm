@@ -5955,6 +5955,55 @@ def _inspect_lifecycle_state(engine: "LCMEngine", session_id: str, conversation_
     }
 
 
+def _frontier_coverage_assessment(
+    *,
+    max_store_id,
+    highest_compacted,
+    lifecycle_current,
+    lifecycle_finalized,
+    runtime_last_compacted,
+) -> dict:
+    """Compare the four frontier observables into an explicit coverage signal.
+
+    The scalar watermarks cannot express gaps, but their ordering is diagnostic:
+    a lifecycle frontier ahead of actual DAG coverage means the state table
+    claims reflection the DAG does not contain — the post-incident suspect
+    shape.  ``uncompacted_tail_rows`` includes legitimately fresh rows, so it is
+    a size signal, not an alarm by itself.
+    """
+    highest = int(highest_compacted or 0)
+    current = int(lifecycle_current or 0)
+    finalized = int(lifecycle_finalized or 0)
+    runtime = int(runtime_last_compacted or 0)
+    peak = int(max_store_id or 0)
+    lifecycle_minus_dag = current - highest
+    runtime_minus_lifecycle = runtime - current
+    uncompacted_tail_rows = max(0, peak - highest)
+    warnings = []
+    if lifecycle_minus_dag > 0:
+        warnings.append(
+            "lifecycle frontier is ahead of DAG coverage by %d rows — state claims "
+            "reflection the DAG does not contain" % lifecycle_minus_dag
+        )
+    if finalized > highest:
+        warnings.append(
+            "finalized frontier (%d) exceeds DAG coverage (%d) — a completed session "
+            "claims reflection the DAG does not contain" % (finalized, highest)
+        )
+    if runtime_minus_lifecycle < 0:
+        warnings.append(
+            "runtime compaction cursor is behind the lifecycle frontier — possible "
+            "frontier reset or cross-lane clobber"
+        )
+    return {
+        "uncompacted_tail_rows": uncompacted_tail_rows,
+        "lifecycle_minus_dag_rows": lifecycle_minus_dag,
+        "runtime_minus_lifecycle_rows": runtime_minus_lifecycle,
+        "status": "suspect" if warnings else "consistent",
+        "warnings": warnings,
+    }
+
+
 def _inspect_highest_compacted_source_store_id(engine: "LCMEngine", session_id: str) -> int:
     highest = 0
     rows = engine._dag.connection.execute(
@@ -6391,6 +6440,13 @@ def lcm_inspect(args: Dict[str, Any], **kwargs) -> str:
                 "highest_compacted_source_store_id": highest_compacted_source_store_id,
                 "lifecycle_current_frontier_store_id": lifecycle_current_frontier,
                 "lifecycle_last_finalized_frontier_store_id": lifecycle_finalized_frontier,
+                "coverage": _frontier_coverage_assessment(
+                    max_store_id=max_store_id,
+                    highest_compacted=highest_compacted_source_store_id,
+                    lifecycle_current=lifecycle_current_frontier,
+                    lifecycle_finalized=lifecycle_finalized_frontier,
+                    runtime_last_compacted=runtime_last_compacted,
+                ),
             },
         },
         "dag": {

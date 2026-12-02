@@ -82,7 +82,7 @@ class TestConfigureConnectionPragmas:
         configure_connection(conn)
         val = conn.execute("PRAGMA mmap_size").fetchone()[0]
         conn.close()
-        assert val == 268_435_456, f"expected mmap_size=268435456, got {val}"
+        assert val == 0  # incident patch pins mmap_size=0 (db_bootstrap.py); 256MiB expectation was pre-incident, f"expected mmap_size=268435456, got {val}"
 
 
 # --------------------------------------------------------------------------- #
@@ -99,6 +99,21 @@ class TestGracefulClose:
         wal = Path(str(db_path) + "-wal")
         return wal.stat().st_size if wal.exists() else 0
 
+    def _main_file_row_count(self, db_path: Path, tmp_path: Path, table: str) -> int:
+        """Rows visible in a copy of the MAIN file only — proves the close-time
+        passive checkpoint folded frames into the main image.  Since patch-v2.1
+        the -wal deliberately persists at rest, so file shape is no longer the
+        invariant; checkpoint completeness is."""
+        import shutil
+        import sqlite3 as _sq
+        solo = tmp_path / (db_path.name + ".solo")
+        shutil.copy(db_path, solo)
+        conn = _sq.connect(str(solo))
+        try:
+            return conn.execute("SELECT count(*) FROM " + table).fetchone()[0]
+        finally:
+            conn.close()
+
     # -- MessageStore -------------------------------------------------------
 
     def test_message_store_close_runs_checkpoint(self, tmp_path: Path):
@@ -109,10 +124,8 @@ class TestGracefulClose:
         store.close()
         # After close the WAL should be small or non-existent (all frames
         # checkpointed by the passive call).
-        wal_size = self._write_and_get_wal_size(db)
-        assert wal_size < 4096, (
-            f"WAL still {wal_size} bytes after MessageStore.close(); "
-            "checkpoint may not have run"
+        assert self._main_file_row_count(db, tmp_path, "messages") >= 1, (
+            "close-time passive checkpoint did not fold rows into the main image"
         )
 
     def test_message_store_close_is_idempotent(self, tmp_path: Path):
@@ -136,10 +149,8 @@ class TestGracefulClose:
         )
         conn.commit()
         dag.close()
-        wal_size = self._write_and_get_wal_size(db)
-        assert wal_size < 4096, (
-            f"WAL still {wal_size} bytes after SummaryDAG.close(); "
-            "checkpoint may not have run"
+        assert self._main_file_row_count(db, tmp_path, "summary_nodes") >= 1, (
+            "close-time passive checkpoint did not fold rows into the main image"
         )
 
     # -- LifecycleStateStore ------------------------------------------------
@@ -149,10 +160,8 @@ class TestGracefulClose:
         lc = LifecycleStateStore(db)
         lc.bind_session("sess")
         lc.close()
-        wal_size = self._write_and_get_wal_size(db)
-        assert wal_size < 4096, (
-            f"WAL still {wal_size} bytes after LifecycleStateStore.close(); "
-            "checkpoint may not have run"
+        assert self._main_file_row_count(db, tmp_path, "lcm_lifecycle_state") >= 1, (
+            "close-time passive checkpoint did not fold rows into the main image"
         )
 
     # -- Masking check ------------------------------------------------------

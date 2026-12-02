@@ -555,10 +555,7 @@ def register(ctx):
     # receives conversation_history including the assistant response.  The
     # existing _ingest_messages cursor prevents duplicates if compress() runs
     # later the same turn.
-    try:
-        from hermes_cli.plugins import get_plugin_manager as _get_pm
-        _mgr = _get_pm()
-
+    def _register_post_llm_call_hook():
         def _on_post_llm_call(**kwargs):
             history = kwargs.get("conversation_history")
             if not history:
@@ -600,9 +597,40 @@ def register(ctx):
             except Exception as exc:
                 logger.debug("LCM post_llm_call ingest error: %s", exc)
 
-        _mgr._hooks.setdefault("post_llm_call", []).append(_on_post_llm_call)
-        logger.debug("LCM registered post_llm_call hook for per-turn ingest")
-    except Exception as exc:
-        logger.debug("LCM could not register post_llm_call hook: %s", exc)
+        registered = False
+        if callable(register_hook):
+            try:
+                register_hook("post_llm_call", _on_post_llm_call)
+                registered = True
+                logger.debug("LCM registered post_llm_call hook for per-turn ingest")
+            except Exception as exc:
+                logger.warning(
+                    "LCM post_llm_call registration through the public hook API failed: %s",
+                    exc,
+                )
+        if not registered:
+            # Legacy fallback for hosts without the public hook bus.  This mutates
+            # a private plugin-manager table that is outside the dependency contract;
+            # failure here means per-turn ingest never runs, so it must be loud.
+            try:
+                from hermes_cli.plugins import get_plugin_manager as _get_pm
+                _get_pm()._hooks.setdefault("post_llm_call", []).append(_on_post_llm_call)
+                registered = True
+                logger.info("LCM registered post_llm_call hook through the legacy private hook table")
+            except Exception as exc:
+                logger.warning(
+                    "LCM could not register post_llm_call hook by any path: %s — "
+                    "per-turn ingest is DISABLED; messages persist only at compression "
+                    "boundaries and session end",
+                    exc,
+                )
+        return registered
+
+    _post_llm_call_registered = _register_post_llm_call_hook()
+    if not _post_llm_call_registered:
+        logger.warning(
+            "LCM per-turn ingest is NOT registered — conversations that never reach "
+            "compression will not be persisted"
+        )
 
     logger.info("LCM plugin loaded — lossless context management active")

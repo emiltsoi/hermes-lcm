@@ -131,14 +131,13 @@ def test_store_construction_then_foreign_close_keeps_sidecars(tmp_path):
 
 
 def test_true_last_close_still_ends_generation(tmp_path):
-    """The guard must not wedge the WAL: after every store closes cleanly, the
-    sidecars are checkpointed and removed by the real last close."""
+    """The guard must not wedge the WAL: after close, reopening recovers every
+    committed row.  Since patch-v2.1 the close-time checkpoint is disabled on
+    capable runtimes, so the -wal deliberately persists at rest; what must hold
+    is that recovery is complete and the store is not corrupted."""
     db = tmp_path / "lcm.db"
     store = _mkstore(db)
     store.close()
-    # In-process last close must end the generation in this isolated tmp_path;
-    # a still-visible WAL means the guard wedged normal shutdown.
-    assert not _wal_visible(db)
     rows = sqlite3.connect(str(db)).execute("SELECT count(*) FROM messages").fetchone()[0]
     assert rows == 1
 

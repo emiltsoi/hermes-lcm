@@ -33,6 +33,19 @@ This module layers two defenses:
   close: no passive checkpoint, and SQLite's own close-time checkpoint is
   disabled before close.
 
+Patch-v2.1 close discipline: SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE is applied at
+connect time on capable runtimes (Python 3.12+), so close can never perform an
+unvalidated automatic checkpoint after the guard locks are released.  The only
+close-path write is the manual validation-gated passive checkpoint inside the
+held-lock window, revalidated immediately afterwards.  Consequence: ``-wal``
+and ``-shm`` normally persist at rest even after a fully clean shutdown.
+Operators copying ``lcm.db`` MUST copy the sidecars with it as one quiescent
+snapshot or use the SQLite backup API; copying the main file alone silently
+discards committed rows still waiting in the WAL.  On older runtimes the
+legacy validate-then-checkpoint behaviour remains and the close window is
+only partially mitigated; ``status()["close_checkpoint_disabled"]`` reports
+which posture a connection has.
+
 Descriptor race design
 ----------------------
 
@@ -767,6 +780,11 @@ class WalConnectionGuard:
         self.errors: list[str] = []
         self.owner_pid = os.getpid()
         self.last_inspection: GenerationInspection | None = None
+        # Whether SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE was successfully applied to the
+        # guarded connection.  When true, close() can never perform an uncontrolled
+        # automatic checkpoint after the guard locks are released; the only close-path
+        # write is the manual validation-gated checkpoint inside the lock window.
+        self.close_checkpoint_disabled = False
 
     def _degrade_or_raise(self, exc: WalGuardError) -> ArmResult:
         message = f"{self.owner}: {exc}"
@@ -955,10 +973,33 @@ class WalConnectionGuard:
                 self.log.error(message)
                 raise WalGuardUnavailableError(message)
         elif self.checkpoint_on_close:
+            if not self.close_checkpoint_disabled:
+                self.log.warning(
+                    "%s: runtime cannot disable SQLite close-time checkpoint for %s; "
+                    "the close window is only partially mitigated on this runtime",
+                    self.owner,
+                    self.db_path,
+                )
             try:
                 sqlite3.Connection.execute(conn, "PRAGMA wal_checkpoint(PASSIVE)")
             except sqlite3.Error:
                 pass  # best-effort, exactly like the pre-incident close path
+            # The validation above is stale once the checkpoint completes.  The manual
+            # checkpoint itself ran inside the held-lock window, but revalidate so a
+            # replacement that slipped in is at least surfaced loudly before close.
+            post = inspect_generation(self.db_path)
+            post_loss = _generation_loss_details(post, self.recorded)
+            if post_loss:
+                self.generation_lost = True
+                self.state = "generation-lost"
+                self.log.error(
+                    "%s: WAL/SHM generation loss detected for %s AFTER the close-time "
+                    "checkpoint: %s. Frames may have been folded before the replacement "
+                    "became visible; treat the store as suspect and validate from a copy.",
+                    self.owner,
+                    self.db_path,
+                    " | ".join(post_loss),
+                )
 
         release_errors = release(self.held, self.db_path, log=self.log)
         if release_errors:
@@ -973,6 +1014,7 @@ class WalConnectionGuard:
             "owner": self.owner,
             "db_path": self.db_path,
             "state": self.state,
+            "close_checkpoint_disabled": self.close_checkpoint_disabled,
             "strict": self.strict,
             "writable": self.writable,
             "attached": self.attached,
@@ -1095,6 +1137,7 @@ def connect(
         return conn
 
     conn = sqlite3.connect(database, *args, factory=factory, **kwargs)
+    conn._lcm_wal_guard.close_checkpoint_disabled = disable_checkpoint_on_close(conn)  # noqa: SLF001
     try:
         # Do not pin the main-file lock range while the database is still in a
         # rollback-journal mode: converting it to WAL legitimately needs the

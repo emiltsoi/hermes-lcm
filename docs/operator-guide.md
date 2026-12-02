@@ -88,7 +88,13 @@ Restart Hermes after updating.
    database. After all writers are fully stopped, copy the profile's `lcm.db`
    plus any existing `lcm.db-wal` and `lcm.db-shm` companions together as one
    quiescent snapshot. Do not copy these files separately while a writer is
-   live.
+   live. **Since the close-safety hardening, `-wal`/`-shm` normally persist
+   even after a fully clean shutdown** — SQLite's close-time checkpoint is
+   deliberately disabled so that close can never fold frames into the wrong
+   WAL generation. A missing `-wal` is no longer evidence of a clean state,
+   and copying `lcm.db` alone discards every committed row still waiting in
+   the sidecar. When in doubt, prefer `/lcm backup` or SQLite's backup API,
+   which always produce a complete single-file snapshot.
 3. Update the plugin checkout to the RC and restart Hermes.
 4. Send one normal message, then confirm `lcm_status` reports plugin version
    `1.0.0-rc.1` and the expected database path.

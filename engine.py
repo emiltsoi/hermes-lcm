@@ -755,6 +755,13 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         self._compression_boundary_active_placeholder_digest_ordinals: dict[str, set[int]] = {}
         self._compression_boundary_stored_placeholder_digest_counts: dict[str, int] = {}
         self._thread_context = threading.local()
+        # Concurrency probe (patch-v2.1): settles whether production can drive
+        # concurrent compress() entries on one engine instance — the answer
+        # decides whether compaction needs serialization or an assertion.
+        self._compress_inflight_lock = threading.Lock()
+        self._compress_inflight = 0
+        self._compress_max_inflight = 0
+        self._compress_total_calls = 0
         self._auxiliary_session_ids: set[str] = set()
         self._auxiliary_lineage_session_ids: set[str] = set()
         self._auxiliary_last_prompt_tokens: dict[str, int] = {}
@@ -4219,6 +4226,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             "effective_context_length_reason": self.effective_context_length_reason,
             "threshold_tokens": self.threshold_tokens,
             "last_compression_status": self._last_compression_status,
+            "compress_concurrency": self.compress_concurrency_snapshot(),
             "last_compression_noop_reason": self._last_compression_noop_reason,
             "threshold_full_sweep": dict(self._last_threshold_full_sweep),
             "ingest_failure_count": self._ingest_failure_count,

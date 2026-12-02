@@ -388,11 +388,39 @@ class CompactionMixin:
             kept.append(message)
         return kept
 
+    def compress_concurrency_snapshot(self) -> dict:
+        """Probe: concurrent compress() entries observed on this engine instance."""
+        try:
+            with self._compress_inflight_lock:
+                return {
+                    "inflight": self._compress_inflight,
+                    "max_inflight": self._compress_max_inflight,
+                    "total_calls": self._compress_total_calls,
+                }
+        except (AttributeError, TypeError):
+            return {"inflight": 0, "max_inflight": 0, "total_calls": 0}
+
     def compress(self, messages: List[Dict[str, Any]],
                  current_tokens: int = None,
                  focus_topic: Optional[str] = None,
                  force: bool = False) -> List[Dict[str, Any]]:
         """Run compaction and leave a terminal public status on every failure."""
+        try:
+            lock = self._compress_inflight_lock
+        except AttributeError:
+            lock = None
+        if lock is not None:
+            with lock:
+                self._compress_inflight += 1
+                self._compress_total_calls += 1
+                if self._compress_inflight > self._compress_max_inflight:
+                    self._compress_max_inflight = self._compress_inflight
+                    if self._compress_max_inflight > 1:
+                        logger.warning(
+                            "LCM concurrent compress() entries observed on one engine "
+                            "instance (inflight=%d) — compaction serialization question is LIVE",
+                            self._compress_max_inflight,
+                        )
         try:
             return self._compress_impl(
                 messages,
@@ -405,6 +433,9 @@ class CompactionMixin:
             self._last_compression_noop_reason = ""
             raise
         finally:
+            if lock is not None:
+                with lock:
+                    self._compress_inflight -= 1
             # Runs for every outcome (noop, sanitize-only, success, error) so the
             # host's attempt log always gets this attempt's real leaf-pass count.
             self._publish_attempt_compression_telemetry()
