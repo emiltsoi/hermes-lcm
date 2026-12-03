@@ -5995,13 +5995,41 @@ def _frontier_coverage_assessment(
             "runtime compaction cursor is behind the lifecycle frontier — possible "
             "frontier reset or cross-lane clobber"
         )
-    return {
+    if current and finalized > current:
+        warnings.append(
+            "finalized frontier (%d) exceeds the current lifecycle frontier (%d) — "
+            "frontier regression shape" % (finalized, current)
+        )
+    runtime_minus_dag = runtime - highest
+    if runtime and runtime_minus_dag < 0:
+        warnings.append(
+            "runtime compaction cursor is behind DAG coverage by %d rows — state "
+            "under-claims what the DAG contains" % (-runtime_minus_dag)
+        )
+    # Honesty gate: a zeroed cursor against non-zero DAG coverage means the probe
+    # cannot measure anything this session.  "consistent" is a positive claim and
+    # must not be printed for inputs where the measurement is impossible.
+    cursors_reset = highest > 0 and (current == 0 or runtime == 0)
+    if cursors_reset:
+        status = "unverified"
+        reason = "cursors reset — coverage not measurable this session"
+    elif warnings:
+        status = "suspect"
+        reason = ""
+    else:
+        status = "consistent"
+        reason = ""
+    out = {
         "uncompacted_tail_rows": uncompacted_tail_rows,
         "lifecycle_minus_dag_rows": lifecycle_minus_dag,
         "runtime_minus_lifecycle_rows": runtime_minus_lifecycle,
-        "status": "suspect" if warnings else "consistent",
+        "runtime_minus_dag_rows": runtime_minus_dag,
+        "status": status,
         "warnings": warnings,
     }
+    if reason:
+        out["reason"] = reason
+    return out
 
 
 def _inspect_highest_compacted_source_store_id(engine: "LCMEngine", session_id: str) -> int:

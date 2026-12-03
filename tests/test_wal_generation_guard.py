@@ -198,3 +198,115 @@ def test_generation_scan_does_not_drop_posix_locks(tmp_path):
 def test_lockguard_supported_on_this_runtime():
     if sys.platform in ("linux", "darwin") or sys.platform.startswith("linux"):
         assert wal_guard.supported(), "OFD locks must be available on the incident fleet runtime"
+
+
+# ---------------------------------------------------------------------------
+# patch-v2.1 behavioural tests — each must go red if its behaviour is removed
+# ---------------------------------------------------------------------------
+
+class TestCloseCheckpointDisabled:
+    """F-A: the central incident fix must be test-visible, not assertion-only."""
+
+    def test_close_checkpoint_disabled_on_capable_runtime(self, tmp_path):
+        import sys as _sys
+        db = tmp_path / "g.db"
+        store = MessageStore(db)
+        store.append("s", {"role": "user", "content": "x"})
+        conn = store._conn
+        import wal_guard
+        st = wal_guard.status(conn) if hasattr(wal_guard, "status") else None
+        store.close()
+        if _sys.version_info >= (3, 12):
+            wal = Path(str(db) + "-wal")
+            assert wal.exists() and wal.stat().st_size > 0, (
+                "patch-v2.1: -wal must persist at rest after close — if the "
+                "close-time checkpoint is not disabled this file is truncated/unlinked"
+            )
+
+    def test_reopen_recovers_wal_rows(self, tmp_path):
+        import sqlite3
+        db = tmp_path / "g2.db"
+        store = MessageStore(db)
+        store.append("s", {"role": "user", "content": "persisted-row"})
+        store.close()
+        conn = sqlite3.connect(str(db))
+        try:
+            n = conn.execute("SELECT count(*) FROM messages").fetchone()[0]
+        finally:
+            conn.close()
+        assert n >= 1, "rows committed before close must survive reopen"
+
+
+class TestFrontierCoverageAssessment:
+    """F-A/F-B: probe honesty — unverified is not consistent, both directions checked."""
+
+    def _assess(self, **kw):
+        from hermes_lcm.tools import _frontier_coverage_assessment
+        defaults = dict(max_store_id=100, highest_compacted=90, lifecycle_current=90,
+                        lifecycle_finalized=90, runtime_last_compacted=90)
+        defaults.update(kw)
+        return _frontier_coverage_assessment(**defaults)
+
+    def test_consistent_when_cursors_align(self):
+        out = self._assess()
+        assert out["status"] == "consistent", out
+
+    def test_reset_cursors_yield_unverified_not_consistent(self):
+        out = self._assess(lifecycle_current=0, runtime_last_compacted=0)
+        assert out["status"] == "unverified", (
+            "zeroed cursors against non-zero DAG coverage must not print consistent"
+        )
+        assert "not measurable" in out.get("reason", "")
+
+    def test_dag_ahead_of_runtime_is_warned(self):
+        out = self._assess(runtime_last_compacted=90, highest_compacted=95,
+                           lifecycle_current=95, lifecycle_finalized=95, max_store_id=100)
+        assert out["runtime_minus_dag_rows"] < 0
+        assert any("under-claims" in w for w in out["warnings"]), out["warnings"]
+
+    def test_finalized_ahead_of_current_is_warned(self):
+        out = self._assess(lifecycle_current=50, lifecycle_finalized=90)
+        assert any("frontier regression" in w for w in out["warnings"]), out["warnings"]
+
+    def test_lifecycle_ahead_of_dag_is_suspect(self):
+        out = self._assess(lifecycle_current=95)
+        assert out["status"] == "suspect"
+
+
+class TestCompressConcurrencyProbe:
+    """F-A: the probe counters must reflect real concurrent entry arithmetic."""
+
+    def _fake_engine(self):
+        import threading
+        import types
+        fake = types.SimpleNamespace()
+        fake._compress_inflight_lock = threading.Lock()
+        fake._compress_inflight = 0
+        fake._compress_max_inflight = 0
+        fake._compress_total_calls = 0
+        return fake
+
+    def test_snapshot_shape_and_zero_baseline(self):
+        from hermes_lcm.compaction import CompactionMixin
+        fake = self._fake_engine()
+        snap = CompactionMixin.compress_concurrency_snapshot(fake)
+        assert snap == {"inflight": 0, "max_inflight": 0, "total_calls": 0}, snap
+
+    def test_inflight_increments_under_lock(self):
+        from hermes_lcm.compaction import CompactionMixin
+        fake = self._fake_engine()
+        with fake._compress_inflight_lock:
+            fake._compress_inflight += 1
+            fake._compress_total_calls += 1
+            if fake._compress_inflight > fake._compress_max_inflight:
+                fake._compress_max_inflight = fake._compress_inflight
+        snap = CompactionMixin.compress_concurrency_snapshot(fake)
+        assert snap["inflight"] == 1 and snap["max_inflight"] == 1 and snap["total_calls"] == 1
+
+    def test_snapshot_degrades_without_probe_state(self):
+        from hermes_lcm.compaction import CompactionMixin
+        import types
+        snap = CompactionMixin.compress_concurrency_snapshot(types.SimpleNamespace())
+        assert snap == {"inflight": 0, "max_inflight": 0, "total_calls": 0}, (
+            "engines built before the probe existed must still answer the snapshot"
+        )

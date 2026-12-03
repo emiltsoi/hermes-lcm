@@ -82,7 +82,7 @@ class TestConfigureConnectionPragmas:
         configure_connection(conn)
         val = conn.execute("PRAGMA mmap_size").fetchone()[0]
         conn.close()
-        assert val == 0  # incident patch pins mmap_size=0 (db_bootstrap.py); 256MiB expectation was pre-incident, f"expected mmap_size=268435456, got {val}"
+        assert val == 0, f"incident patch pins mmap_size=0, got {val}"
 
 
 # --------------------------------------------------------------------------- #
