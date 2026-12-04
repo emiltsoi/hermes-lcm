@@ -137,10 +137,10 @@ else:
 _FLOCK_FORMAT = "@qqihh" if sys.platform == "darwin" or "bsd" in sys.platform else "@hhqqi"
 
 Identity = tuple[int, int]
-Held = dict[Identity, tuple[int, int]]  # inode -> (start, length) range this handle guards
+Held = dict[Identity, tuple[int, int, frozenset]]  # inode -> (start, length, armed fd set) this handle guards
 
 _LOCK = threading.Lock()
-_HANDLES: dict[Identity, int] = {}
+_HANDLES: dict[Identity, dict[int, int]] = {}  # inode -> {fd: refcount} across all guards
 _HANDLES_PID: int | None = None
 _ANNOUNCED_ARMED: set[str] = set()
 _PREFLIGHT_LOCK = threading.Lock()
@@ -495,7 +495,11 @@ def inspect_generation(db_path, *, lock: bool = False) -> GenerationInspection:
             else:
                 lock_errors.append(f"fd {obs.fd} {obs.suffix}: descriptor changed during OFD lock; lock ignored")
             return
-        locked[obs.identity] = (start, length)
+        entry = locked.get(obs.identity)
+        if entry is None:
+            locked[obs.identity] = (start, length, {obs.fd})
+        else:
+            entry[2].add(obs.fd)
 
     observed, complete, scan_errors = _scan_database_descriptors(
         base,
@@ -517,12 +521,15 @@ def inspect_generation(db_path, *, lock: bool = False) -> GenerationInspection:
             f"before={current} after={current_after}"
         )
         current = current_after
+    frozen_locked: Held = {
+        ident: (val[0], val[1], frozenset(val[2])) for ident, val in locked.items()
+    }
     inspection = GenerationInspection(
         current=current,
         observed=observed,
         scan_complete=complete,
         scan_errors=scan_errors,
-        locked=locked,
+        locked=frozen_locked,
         lock_errors=lock_errors,
     )
     for suffix in ("-wal", "-shm"):
@@ -540,14 +547,30 @@ def inspect_generation(db_path, *, lock: bool = False) -> GenerationInspection:
 
 
 def _handle_add(held: Held, newly_locked: Held) -> None:
-    """Add successful inode locks to one guard handle and the process count."""
+    """Add successful inode locks to one guard handle and the process per-fd accounting.
+
+    The process accounting is a per-fd refcount because arms are process-wide:
+    every arm OFD-locks every matching descriptor it finds, so different guards
+    routinely hold the same fd.  A descriptor's lock may only be dropped when no
+    live guard's armed set contains it — the count tracks exactly that.
+    """
     global _HANDLES_PID
     if not _HANDLES:
         _HANDLES_PID = os.getpid()
     for ident, rng in newly_locked.items():
-        if ident not in held:
-            held[ident] = rng
-            _HANDLES[ident] = _HANDLES.get(ident, 0) + 1
+        start, length, new_fds = rng
+        if ident in held:
+            start, length, existing = held[ident]
+            added = set(new_fds) - set(existing)
+            if not added:
+                continue
+            held[ident] = (start, length, frozenset(set(existing) | set(new_fds)))
+        else:
+            added = set(new_fds)
+            held[ident] = (start, length, frozenset(new_fds))
+        fdcounts = _HANDLES.setdefault(ident, {})
+        for fd in added:
+            fdcounts[fd] = fdcounts.get(fd, 0) + 1
 
 
 def _path_identity_map(db_path) -> dict[str, Optional[Identity]]:
@@ -687,28 +710,49 @@ def release(held: Held, db_path=None, *, log=None) -> list[str]:
                 f"guard handle accounting belongs to pid {_HANDLES_PID}, not forked pid {os.getpid()}; "
                 "inherited OFD locks left untouched"
             ]
-        to_unlock: Held = {}
+        # Per-fd exclusivity accounting.  Arms are process-wide — every arm
+        # OFD-locks every matching descriptor in the process — so the same fd
+        # routinely sits in several guards' armed sets.  An fd becomes
+        # exclusively owned by this release only when its refcount reaches
+        # zero, meaning no other live guard's armed set contains it.  Only
+        # exclusively-owned fds may be OFD-unlocked; anything else belongs to
+        # another guard — including descriptors armed fresh after this snapshot,
+        # which can never be in this guard's set (the R-b interleaving).
+        exclusive: dict[int, tuple[Identity, int, int]] = {}
+        posix_ranges: dict[Identity, tuple[int, int]] = {}
         for ident, rng in list(held.items()):
-            remaining = _HANDLES.get(ident, 1) - 1
-            if remaining > 0:
-                _HANDLES[ident] = remaining
-            else:
+            start, length, fds = rng
+            fdcounts = _HANDLES.get(ident)
+            for fd in fds:
+                if fdcounts is not None and fd in fdcounts:
+                    fdcounts[fd] -= 1
+                    if fdcounts[fd] <= 0:
+                        del fdcounts[fd]
+                        exclusive[fd] = (ident, start, length)
+                else:
+                    errors.append(
+                        f"fd {fd} inode {ident}: untracked descriptor in release accounting; OFD lock left in place"
+                    )
+            if fdcounts is not None and not fdcounts:
                 _HANDLES.pop(ident, None)
-                to_unlock[ident] = rng
+            posix_ranges[ident] = (start, length)
         held.clear()
-        if not to_unlock:
-            return []
 
     # Lock released.  Everything below runs on the exclusively-owned snapshot:
-    # to_unlock only ever receives idents whose refcount reached zero, so no
-    # other release can be processing them; the accounting that establishes
-    # that exclusivity is what the lock protects, and it is already done.
-    # The syscalls (fstat / directory scan / fcntl) are slow and potentially
-    # blocking on network filesystems — they must not run under the
-    # process-global lock, where one stalled syscall serializes every guard
-    # operation in the process (F2, LCM-PHASE1-RESPONSE-20261204).
+    # the accounting that establishes per-fd exclusivity is what the lock
+    # protects, and it is already done.  The syscalls (fstat / directory scan /
+    # fcntl) are slow and potentially blocking on network filesystems — they
+    # must not run under the process-global lock, where one stalled syscall
+    # serializes every guard operation in the process (F2,
+    # LCM-PHASE1-RESPONSE-20261204).
+    if not exclusive:
+        if errors:
+            for error in errors:
+                log.error("WAL lock guard release degraded: %s", error)
+        return errors
+
     def restore_then_unlock(fd: int, obs: DescriptorObservation) -> None:
-        rng = to_unlock.get(obs.identity)
+        rng = posix_ranges.get(obs.identity)
         if rng is None:
             return
         start, length = rng
@@ -733,6 +777,13 @@ def release(held: Held, db_path=None, *, log=None) -> list[str]:
             errors.append(
                 f"fd {obs.fd} inode {obs.identity}: descriptor changed during release; OFD lock left in place"
             )
+            return
+        owned = exclusive.get(fd)
+        if owned is None or owned[0] != obs.identity:
+            # Not exclusively this caller's descriptor: either another live
+            # guard's armed set still contains it, or it was armed fresh after
+            # the snapshot.  The POSIX re-lock above is benign and idempotent,
+            # but the OFD lock is not this release's to drop.
             return
         try:
             _ofd_lock(fd, _F_UNLCK, start, length)
@@ -1030,7 +1081,7 @@ class WalConnectionGuard:
             "checkpoint_on_close": self.checkpoint_on_close,
             "preconnect_identity": dict(self.preconnect_identity),
             "recorded": dict(self.recorded),
-            "held": dict(self.held),
+            "held": {ident: (r[0], r[1], sorted(r[2])) for ident, r in self.held.items()},
             "closed": self.closed,
             "errors": tuple(self.errors),
             "scan_complete": None if inspection is None else inspection.scan_complete,

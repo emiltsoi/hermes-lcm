@@ -380,3 +380,117 @@ def test_release_scan_runs_outside_process_global_lock(tmp_path):
         f"(entries {state['entries']}, max concurrent {state['max']}) — release work is "
         "serialized behind the process-global lock"
     )
+
+
+@pytest.mark.skipif(not wal_guard.supported(), reason="OFD locks unavailable")
+def test_release_never_unlocks_freshly_armed_foreign_descriptors(tmp_path):
+    """R-b/v2.3 regression: a release whose accounting snapshot predates a
+    fresh arm must not OFD-unlock the fresh armer's own descriptors, even
+    though the release scan observes them on the same inode.
+
+    The interleaving is reproduced deterministically: the fresh store is
+    armed from inside the release scan window itself (possible because v2.2
+    moved the scan out of the process-global lock).  Assertions are
+    structural — which fds the unlock fcntls target — never wall-clock.
+    """
+    from hermes_lcm.store import MessageStore
+
+    db = tmp_path / "shared.db"
+    store_a = MessageStore(db)
+    store_a.append("s", {"role": "user", "content": "x"})
+
+    # Capture A's armed fd set before close clears the held dict.
+    a_fds = set()
+    for _ident, (_start, _length, fds) in store_a._wal_lock_guard.items():
+        a_fds |= set(fds)
+    assert a_fds, "store A armed no descriptors — fixture broken"
+
+    spawned = {"done": False, "store_b": None}
+    orig_scan = wal_guard._scan_database_descriptors
+    orig_ofd = wal_guard._ofd_lock
+    unlock_calls = []
+
+    def spy_ofd(fd, lock_type, start, length, *, cmd=None):
+        if lock_type == wal_guard._F_UNLCK:
+            unlock_calls.append(fd)
+        return orig_ofd(fd, lock_type, start, length, cmd=cmd)
+
+    def interleaving_scan(db_path, *, on_match=None):
+        if on_match is not None and not spawned["done"]:
+            # We are inside A's release scan phase: the fresh arm happens now,
+            # after A's accounting snapshot but before the scan inspects fds.
+            spawned["done"] = True
+            spawned["store_b"] = MessageStore(db)
+            spawned["store_b"].append("s", {"role": "user", "content": "y"})
+        return orig_scan(db_path, on_match=on_match)
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(wal_guard, "_scan_database_descriptors", interleaving_scan)
+    monkeypatch.setattr(wal_guard, "_ofd_lock", spy_ofd)
+    store_a.close()
+    monkeypatch.undo()
+
+    assert spawned["store_b"] is not None, "interleaving never fired — test is blind"
+    store_b = spawned["store_b"]
+    b_fds = set()
+    for _ident, (_start, _length, fds) in store_b._wal_lock_guard.items():
+        b_fds |= set(fds)
+    b_own = b_fds - a_fds
+    assert b_own, "store B contributed no descriptors of its own — fixture broken"
+
+    try:
+        # Positive control: the release really performed unlock work on A's fds.
+        assert any(fd in a_fds for fd in unlock_calls), (
+            f"no unlock targeted A's own descriptors {sorted(a_fds)}; "
+            f"unlock calls were {unlock_calls} — release path did not exercise the dance"
+        )
+        # The regression assertion: not one of B's own live descriptors was unlocked.
+        hit = sorted(fd for fd in unlock_calls if fd in b_own)
+        assert not hit, (
+            f"release OFD-unlocked freshly-armed foreign descriptors {hit} — "
+            "the R-b interleaving is open"
+        )
+    finally:
+        store_b.close()
+
+
+@pytest.mark.skipif(not wal_guard.supported(), reason="OFD locks unavailable")
+def test_shared_fd_guard_close_unlocks_nothing_while_peer_lives(tmp_path):
+    """Two stores on the same db share descriptors through process-wide arms:
+    the second arm locks the first store's fds too.  Closing the FIRST store
+    must therefore perform no OFD unlocks at all on shared descriptors —
+    per-fd refcounting is what keeps the survivor protected.  This is the
+    fleet's multi-store-per-process shape.
+    """
+    from hermes_lcm.store import MessageStore
+
+    db = tmp_path / "shared.db"
+    store_a = MessageStore(db)
+    store_a.append("s", {"role": "user", "content": "a"})
+    store_b = MessageStore(db)
+    store_b.append("s", {"role": "user", "content": "b"})
+
+    a_fds = set()
+    for _ident, (_s, _l, fds) in store_a._wal_lock_guard.items():
+        a_fds |= set(fds)
+    assert a_fds, "store A armed no descriptors — fixture broken"
+
+    orig_ofd = wal_guard._ofd_lock
+    unlock_calls = []
+
+    def spy_ofd(fd, lock_type, start, length, *, cmd=None):
+        if lock_type == wal_guard._F_UNLCK:
+            unlock_calls.append(fd)
+        return orig_ofd(fd, lock_type, start, length, cmd=cmd)
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(wal_guard, "_ofd_lock", spy_ofd)
+    store_a.close()
+    monkeypatch.undo()
+
+    shared_hits = sorted(fd for fd in unlock_calls if fd in a_fds)
+    assert not shared_hits, (
+        f"closing the first store OFD-unlocked shared descriptors {shared_hits} "
+        "while the peer guard still relies on them"
+    )
+    store_b.close()
