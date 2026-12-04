@@ -183,7 +183,7 @@ def test_generation_scan_does_not_drop_posix_locks(tmp_path):
 
     assert _posix_lock_probe(db, wal_guard._SHARED_FIRST, wal_guard._SHARED_SIZE) == "conflict"
     assert _posix_lock_probe(shm, wal_guard._SHM_DMS_BYTE, 1) == "conflict"
-    inspection = wal_guard.inspect_generation(db, lock=False)
+    inspection = wal_guard.inspect_generation(db)
     assert inspection.scan_complete, inspection.scan_errors
     assert _posix_lock_probe(db, wal_guard._SHARED_FIRST, wal_guard._SHARED_SIZE) == "conflict"
     assert _posix_lock_probe(shm, wal_guard._SHM_DMS_BYTE, 1) == "conflict"
@@ -590,3 +590,105 @@ def test_release_never_unlocks_descriptor_rearmed_in_scan_window(tmp_path):
         )
     finally:
         store_b.close()
+
+
+@pytest.mark.skipif(not wal_guard.supported(), reason="OFD locks unavailable")
+def test_arm_scan_runs_outside_process_global_lock(tmp_path):
+    """R-a/v2.3a structural: concurrent arms must be able to overlap in the
+    scan phase.  Before the split, scan+fstat+fcntl all ran under one _LOCK
+    hold on the open path — the serialization Linda's falsifier convicted on
+    the close path.  Workload-level discrimination: this is an open-only
+    workload, so validation scans (close-path) do not exist; preflight is
+    pre-warmed so its one-time scan cannot supply spurious overlap.  Asserts
+    structure, never wall time.
+    """
+    from hermes_lcm.store import MessageStore
+
+    wal_guard.preflight(refresh=True)  # pre-warm: keep preflight's scan out of the measurement
+
+    state = {"cur": 0, "max": 0, "entries": 0}
+    state_lock = threading.Lock()
+    orig_scan_fn = wal_guard._scan_database_descriptors
+
+    def instrumented_scan(db_path, *, on_match=None):
+        with state_lock:
+            state["cur"] += 1
+            state["entries"] += 1
+            state["max"] = max(state["max"], state["cur"])
+        try:
+            time.sleep(0.02)  # overlap window: only exploitable outside the lock
+            return orig_scan_fn(db_path, on_match=on_match)
+        finally:
+            with state_lock:
+                state["cur"] -= 1
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(wal_guard, "_scan_database_descriptors", instrumented_scan)
+    errors = []
+    stores = []
+
+    def opener(i):
+        try:
+            store = MessageStore(tmp_path / f"arm-{i}.db")
+            store.append("s", {"role": "user", "content": "x"})
+            stores.append(store)
+        except Exception as exc:  # pragma: no cover - diagnostic
+            errors.append(exc)
+
+    threads = [threading.Thread(target=opener, args=(i,)) for i in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+    monkeypatch.undo()
+
+    try:
+        assert not any(t.is_alive() for t in threads), "open threads wedged"
+        assert not errors, f"open errors: {errors}"
+        assert state["entries"] > 0, "arm path never scans in this workload — probe is blind"
+        assert state["max"] > 1, (
+            f"arm scan never overlapped across {len(threads)} concurrent opens "
+            f"(entries {state['entries']}, max concurrent {state['max']}) — the open-path "
+            "scan is serialized behind the process-global lock"
+        )
+    finally:
+        for store in stores:
+            store.close()
+
+
+@pytest.mark.skipif(not wal_guard.supported(), reason="OFD locks unavailable")
+def test_arm_registration_is_atomic_with_acquisition(tmp_path):
+    """R-a/v2.3a atomicity invariant: _handle_add must run while _LOCK is
+    held, because acquisition and registration are one atomic unit — a
+    release snapshotting between them would judge the fresh locks exclusive
+    and drop them (the race the naive separation re-opens).  Probed
+    structurally: a non-blocking acquire inside the registration path must
+    FAIL because the current thread already holds the non-reentrant lock.
+    Mutation: moving registration outside the locked section turns this red.
+    """
+    from hermes_lcm.store import MessageStore
+
+    states = []
+    orig = wal_guard._handle_add
+
+    def spy(held, newly_locked):
+        probe = wal_guard._LOCK.acquire(blocking=False)
+        if probe:
+            wal_guard._LOCK.release()
+            states.append("unlocked")
+        else:
+            states.append("held")
+        return orig(held, newly_locked)
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(wal_guard, "_handle_add", spy)
+    store = MessageStore(tmp_path / "atomic.db")
+    store.append("s", {"role": "user", "content": "x"})
+    monkeypatch.undo()
+
+    assert states, "registration never ran — probe is blind"
+    assert "unlocked" not in states, (
+        "accounting registration ran outside the process-global lock — acquisition "
+        "and registration are not atomic, the naive-separation race is open"
+    )
+    store.close()

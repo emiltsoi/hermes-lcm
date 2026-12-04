@@ -448,13 +448,14 @@ def _scan_database_descriptors(
     return observations, complete, errors
 
 
-def inspect_generation(db_path, *, lock: bool = False) -> GenerationInspection:
+def inspect_generation(db_path) -> GenerationInspection:
     """Inspect current sidecar paths and this process's descriptors.
 
-    When ``lock`` is true, matching main/shm descriptors are OFD-locked after
-    a post-fcntl identity revalidation; successful inode/range pairs are
-    returned in ``inspection.locked``.  The caller owns handle-count accounting
-    for them.
+    Purely read-only since v2.3a: scanning never locks.  OFD acquisition
+    happens only in :func:`_lock_observations_for_arm`, under the process
+    lock, so that acquisition and accounting registration are one atomic
+    unit — a scan that locks cannot be atomic with its own registration,
+    and that window is a live race (LCM-RA-RULING-20261204).
     """
     base = os.path.abspath(os.fspath(db_path))
     current = {
@@ -462,49 +463,7 @@ def inspect_generation(db_path, *, lock: bool = False) -> GenerationInspection:
         "-wal": _identity(base + "-wal"),
         "-shm": _identity(base + "-shm"),
     }
-    locked: Held = {}
-    lock_errors: list[str] = []
-
-    def lock_match(fd: int, obs: DescriptorObservation) -> None:
-        if obs.suffix == "":
-            start, length = _SHARED_FIRST, _SHARED_SIZE
-        elif obs.suffix == "-shm":
-            start, length = _SHM_DMS_BYTE, 1
-        else:
-            return  # locking the WAL file itself is not part of SQLite's DMS design
-        try:
-            acquired = _ofd_lock(fd, _F_RDLCK, start, length)
-        except OSError as exc:
-            lock_errors.append(f"fd {obs.fd} {obs.suffix}: OFD lock error: {exc}")
-            return
-        if not acquired:
-            lock_errors.append(f"fd {obs.fd} {obs.suffix}: OFD read lock conflict")
-            return
-        if not _descriptor_still_matches(fd, obs):
-            # The numbered fd closed/reused during the tiny fcntl window.  Do
-            # not account the lock as protecting SQLite.  Best-effort unlock is
-            # safe to attempt while the descriptor still fails the exact-match
-            # check; if it fails, the stray OFD lock dies with that unrelated
-            # open-file description rather than with lcm.db.
-            try:
-                _ofd_lock(fd, _F_UNLCK, start, length)
-            except OSError as exc:
-                lock_errors.append(
-                    f"fd {obs.fd} {obs.suffix}: descriptor changed during OFD lock; cleanup unlock failed: {exc}"
-                )
-            else:
-                lock_errors.append(f"fd {obs.fd} {obs.suffix}: descriptor changed during OFD lock; lock ignored")
-            return
-        entry = locked.get(obs.identity)
-        if entry is None:
-            locked[obs.identity] = (start, length, {obs.fd})
-        else:
-            entry[2].add(obs.fd)
-
-    observed, complete, scan_errors = _scan_database_descriptors(
-        base,
-        on_match=lock_match if lock and supported() else None,
-    )
+    observed, complete, scan_errors = _scan_database_descriptors(base)
     # Close the stat/scan time-of-check race: if the pathname generation changed
     # while descriptors were being inspected, neither the before nor after view
     # is trustworthy on its own.  Use the after view for classification and mark
@@ -521,16 +480,11 @@ def inspect_generation(db_path, *, lock: bool = False) -> GenerationInspection:
             f"before={current} after={current_after}"
         )
         current = current_after
-    frozen_locked: Held = {
-        ident: (val[0], val[1], frozenset(val[2])) for ident, val in locked.items()
-    }
     inspection = GenerationInspection(
         current=current,
         observed=observed,
         scan_complete=complete,
         scan_errors=scan_errors,
-        locked=frozen_locked,
-        lock_errors=lock_errors,
     )
     for suffix in ("-wal", "-shm"):
         current_identity = current[suffix]
@@ -544,6 +498,58 @@ def inspect_generation(db_path, *, lock: bool = False) -> GenerationInspection:
         inspection.coherent[suffix] = coherent
         inspection.retired[suffix] = retired
     return inspection
+
+
+def _lock_observations_for_arm(inspection: GenerationInspection) -> None:
+    """OFD-lock the validated observations of a completed scan (arm phase P2).
+
+    MUST be called under ``_LOCK``: acquisition here and the accounting
+    registration in ``_handle_add`` directly after form one atomic unit, so a
+    concurrent release either snapshots before this section (the locks do not
+    exist yet — nothing of this arm's can be dropped) or after it (the live
+    refcount already shows them).  The fcntls are non-blocking; the only
+    blocking syscall inside is the bounded post-fcntl revalidation — a few
+    matched descriptors, versus the hundreds the scan examines outside the
+    lock (Option 1 of the v2.3a ruling).
+    """
+    locked: dict[Identity, list] = {}
+    for suffix, observations in inspection.observed.items():
+        if suffix == "":
+            start, length = _SHARED_FIRST, _SHARED_SIZE
+        elif suffix == "-shm":
+            start, length = _SHM_DMS_BYTE, 1
+        else:
+            continue  # locking the WAL file itself is not part of SQLite's DMS design
+        for obs in observations:
+            try:
+                acquired = _ofd_lock(obs.fd, _F_RDLCK, start, length)
+            except OSError as exc:
+                inspection.lock_errors.append(f"fd {obs.fd} {obs.suffix}: OFD lock error: {exc}")
+                continue
+            if not acquired:
+                inspection.lock_errors.append(f"fd {obs.fd} {obs.suffix}: OFD read lock conflict")
+                continue
+            if not _descriptor_still_matches(obs.fd, obs):
+                # The numbered fd closed/reused during the scan-to-lock window.
+                # Do not account the lock as protecting SQLite.  Best-effort
+                # unlock is safe: if it fails, the stray OFD lock dies with that
+                # unrelated open-file description rather than with lcm.db.
+                try:
+                    _ofd_lock(obs.fd, _F_UNLCK, start, length)
+                except OSError as exc:
+                    inspection.lock_errors.append(
+                        f"fd {obs.fd} {obs.suffix}: descriptor changed during OFD lock; cleanup unlock failed: {exc}"
+                    )
+                else:
+                    inspection.lock_errors.append(
+                        f"fd {obs.fd} {obs.suffix}: descriptor changed during OFD lock; lock ignored"
+                    )
+                continue
+            entry = locked.setdefault(obs.identity, [start, length, set()])
+            entry[2].add(obs.fd)
+    inspection.locked = {
+        ident: (val[0], val[1], frozenset(val[2])) for ident, val in locked.items()
+    }
 
 
 def _handle_add(held: Held, newly_locked: Held) -> None:
@@ -880,8 +886,16 @@ class WalConnectionGuard:
                 WalGuardUnavailableError(f"active WAL guard preflight failed: {probe.get('detail')}")
             )
 
+        # P1 outside the lock: the scan and its fstat validations are the
+        # network-bound syscalls — they must not serialize every guard in the
+        # process while a network filesystem stalls (R-a, the open-path half).
+        inspection = inspect_generation(self.db_path)
         with _LOCK:
-            inspection = inspect_generation(self.db_path, lock=True)
+            # P2 inside the lock: non-blocking acquisition fcntls, bounded
+            # post-fcntl validation, and accounting registration — one atomic
+            # unit, so no release can snapshot a state where these locks exist
+            # but the accounting does not know them.
+            _lock_observations_for_arm(inspection)
             self.last_inspection = inspection
             _handle_add(self.held, inspection.locked)
 
