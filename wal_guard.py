@@ -718,8 +718,15 @@ def release(held: Held, db_path=None, *, log=None) -> list[str]:
         # exclusively-owned fds may be OFD-unlocked; anything else belongs to
         # another guard — including descriptors armed fresh after this snapshot,
         # which can never be in this guard's set (the R-b interleaving).
-        exclusive: dict[int, tuple[Identity, int, int]] = {}
+        # Exclusivity is NOT snapshotted here.  It is decided by the live
+        # refcount at the moment the unlock fcntl executes — see the second
+        # locked section below.  A snapshot reads stale the instant it is
+        # taken: a peer arming this caller's own still-open descriptors in
+        # the scan window re-registers them, and any snapshot-time verdict
+        # then unlocks protection the peer just acquired (Linda's v2.3a
+        # race, reproduced red against df6f4dd before this fix).
         posix_ranges: dict[Identity, tuple[int, int]] = {}
+        any_zeroed = False
         for ident, rng in list(held.items()):
             start, length, fds = rng
             fdcounts = _HANDLES.get(ident)
@@ -728,7 +735,7 @@ def release(held: Held, db_path=None, *, log=None) -> list[str]:
                     fdcounts[fd] -= 1
                     if fdcounts[fd] <= 0:
                         del fdcounts[fd]
-                        exclusive[fd] = (ident, start, length)
+                        any_zeroed = True
                 else:
                     errors.append(
                         f"fd {fd} inode {ident}: untracked descriptor in release accounting; OFD lock left in place"
@@ -738,65 +745,65 @@ def release(held: Held, db_path=None, *, log=None) -> list[str]:
             posix_ranges[ident] = (start, length)
         held.clear()
 
-    # Lock released.  Everything below runs on the exclusively-owned snapshot:
-    # the accounting that establishes per-fd exclusivity is what the lock
-    # protects, and it is already done.  The syscalls (fstat / directory scan /
-    # fcntl) are slow and potentially blocking on network filesystems — they
-    # must not run under the process-global lock, where one stalled syscall
-    # serializes every guard operation in the process (F2,
-    # LCM-PHASE1-RESPONSE-20261204).
-    if not exclusive:
+    # Phase split per Linda's v2.3a ruling: blocking syscalls (the scan, the
+    # fstat validations) run outside the lock; the non-blocking fcntls and the
+    # exclusivity decision run inside it, where the decision reads LIVE
+    # accounting at the moment it is acted on.
+    if not any_zeroed:
+        # Nothing became exclusively releasable — every descriptor this guard
+        # held is still counted in other guards' sets.  No scan needed.
         if errors:
             for error in errors:
                 log.error("WAL lock guard release degraded: %s", error)
         return errors
 
-    def restore_then_unlock(fd: int, obs: DescriptorObservation) -> None:
-        rng = posix_ranges.get(obs.identity)
-        if rng is None:
+    validated: list[tuple[int, DescriptorObservation]] = []
+
+    def validate_match(fd: int, obs: DescriptorObservation) -> None:
+        if posix_ranges.get(obs.identity) is None:
             return
-        start, length = rng
         if not _descriptor_still_matches(fd, obs):
             errors.append(
                 f"fd {obs.fd} inode {obs.identity}: descriptor changed before release; OFD lock left in place"
             )
             return
-        try:
-            posix_ok = _ofd_lock(fd, _F_RDLCK, start, length, cmd=_F_SETLK)
-        except OSError as exc:
-            errors.append(
-                f"fd {obs.fd} inode {obs.identity}: POSIX re-lock error before OFD release: {exc}; OFD lock left in place"
-            )
-            return
-        if not posix_ok:
-            errors.append(
-                f"fd {obs.fd} inode {obs.identity}: POSIX re-lock conflict before OFD release; OFD lock left in place"
-            )
-            return
-        if not _descriptor_still_matches(fd, obs):
-            errors.append(
-                f"fd {obs.fd} inode {obs.identity}: descriptor changed during release; OFD lock left in place"
-            )
-            return
-        owned = exclusive.get(fd)
-        if owned is None or owned[0] != obs.identity:
-            # Not exclusively this caller's descriptor: either another live
-            # guard's armed set still contains it, or it was armed fresh after
-            # the snapshot.  The POSIX re-lock above is benign and idempotent,
-            # but the OFD lock is not this release's to drop.
-            return
-        try:
-            _ofd_lock(fd, _F_UNLCK, start, length)
-        except OSError as exc:
-            errors.append(
-                f"fd {obs.fd} inode {obs.identity}: OFD unlock failed after POSIX re-lock: {exc}"
-            )
+        validated.append((fd, obs))
+
+    def perform_locked_releases() -> None:
+        with _LOCK:
+            for fd, obs in validated:
+                start, length = posix_ranges[obs.identity]
+                if _HANDLES.get(obs.identity, {}).get(fd, 0) != 0:
+                    # Another live guard's armed set contains this descriptor
+                    # — including one armed fresh in the scan window, whose
+                    # registration is exactly what the live read exists to see.
+                    # The OFD lock is not this release's to drop.
+                    continue
+                try:
+                    posix_ok = _ofd_lock(fd, _F_RDLCK, start, length, cmd=_F_SETLK)
+                except OSError as exc:
+                    errors.append(
+                        f"fd {obs.fd} inode {obs.identity}: POSIX re-lock error before OFD release: {exc}; OFD lock left in place"
+                    )
+                    continue
+                if not posix_ok:
+                    errors.append(
+                        f"fd {obs.fd} inode {obs.identity}: POSIX re-lock conflict before OFD release; OFD lock left in place"
+                    )
+                    continue
+                try:
+                    _ofd_lock(fd, _F_UNLCK, start, length)
+                except OSError as exc:
+                    errors.append(
+                        f"fd {obs.fd} inode {obs.identity}: OFD unlock failed after POSIX re-lock: {exc}"
+                    )
 
     if db_path is not None:
         _observed, complete, scan_errors = _scan_database_descriptors(
             db_path,
-            on_match=restore_then_unlock,
+            on_match=validate_match,
         )
+        perform_locked_releases()
         if not complete:
             errors.append("release scan incomplete; unmatched OFD locks left in place: " + "; ".join(scan_errors[:3]))
     else:

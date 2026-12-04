@@ -324,12 +324,12 @@ def test_release_scan_runs_outside_process_global_lock(tmp_path):
     Before v2.2 the release scan/fstat/fcntl work ran under the process-global
     _LOCK, so concurrent entries were impossible — exactly the serialization
     that converts one stalled network-filesystem syscall into a process-wide
-    block.  Stores are pre-opened before measurement, so the only _ofd_lock
-    callers active during the close window are release's POSIX-restore/OFD-
-    unlock dance (close-time validation scans never fcntl).  The probe injects
-    a small delay window into _ofd_lock: that window can only overlap across
-    threads if the release work runs outside the lock.  Asserts structure
-    (max concurrent entries > 1), never wall time.
+    block.  v2.3a refined the split: the non-blocking fcntls moved back inside
+    the lock deliberately (they cannot stall), while the blocking scan/fstat
+    work stays outside.  Stores are pre-opened before measurement.  The probe
+    injects a small delay window into the directory scan itself: that window
+    can only overlap across threads if the scan runs outside the lock.
+    Asserts structure (max concurrent entries > 1), never wall time.
     """
     from hermes_lcm.store import MessageStore
 
@@ -341,22 +341,22 @@ def test_release_scan_runs_outside_process_global_lock(tmp_path):
 
     state = {"cur": 0, "max": 0, "entries": 0}
     state_lock = threading.Lock()
-    orig = wal_guard._ofd_lock
+    orig_scan_fn = wal_guard._scan_database_descriptors
 
-    def instrumented(*args, **kwargs):
+    def instrumented_scan(db_path, *, on_match=None):
         with state_lock:
             state["cur"] += 1
             state["entries"] += 1
             state["max"] = max(state["max"], state["cur"])
         try:
             time.sleep(0.02)  # overlap window: only exploitable outside the lock
-            return orig(*args, **kwargs)
+            return orig_scan_fn(db_path, on_match=on_match)
         finally:
             with state_lock:
                 state["cur"] -= 1
 
     monkeypatch = pytest.MonkeyPatch()
-    monkeypatch.setattr(wal_guard, "_ofd_lock", instrumented)
+    monkeypatch.setattr(wal_guard, "_scan_database_descriptors", instrumented_scan)
     errors = []
 
     def closer(store):
@@ -374,11 +374,11 @@ def test_release_scan_runs_outside_process_global_lock(tmp_path):
 
     assert not any(t.is_alive() for t in threads), "close threads wedged"
     assert not errors, f"close errors: {errors}"
-    assert state["entries"] > 0, "release never fcntls in this workload — probe is blind"
+    assert state["entries"] > 0, "close path never scans in this workload — probe is blind"
     assert state["max"] > 1, (
-        f"release fcntl never overlapped across {len(stores)} concurrent closes "
-        f"(entries {state['entries']}, max concurrent {state['max']}) — release work is "
-        "serialized behind the process-global lock"
+        f"close-path scan never overlapped across {len(stores)} concurrent closes "
+        f"(entries {state['entries']}, max concurrent {state['max']}) — blocking scan work "
+        "is serialized behind the process-global lock"
     )
 
 
@@ -439,16 +439,25 @@ def test_release_never_unlocks_freshly_armed_foreign_descriptors(tmp_path):
     assert b_own, "store B contributed no descriptors of its own — fixture broken"
 
     try:
-        # Positive control: the release really performed unlock work on A's fds.
-        assert any(fd in a_fds for fd in unlock_calls), (
-            f"no unlock targeted A's own descriptors {sorted(a_fds)}; "
-            f"unlock calls were {unlock_calls} — release path did not exercise the dance"
-        )
         # The regression assertion: not one of B's own live descriptors was unlocked.
         hit = sorted(fd for fd in unlock_calls if fd in b_own)
         assert not hit, (
             f"release OFD-unlocked freshly-armed foreign descriptors {hit} — "
             "the R-b interleaving is open"
+        )
+        # Positive control, independent of the interleaving: a control store on a
+        # second db must still perform the unlock dance on an ordinary close —
+        # otherwise the zero-hit assertion above is vacuous.
+        unlock_calls.clear()
+        monkeypatch = pytest.MonkeyPatch()
+        monkeypatch.setattr(wal_guard, "_ofd_lock", spy_ofd)
+        control = MessageStore(tmp_path / "control-rb.db")
+        control.append("s", {"role": "user", "content": "c"})
+        control.close()
+        monkeypatch.undo()
+        assert unlock_calls, (
+            "control close performed no unlocks — the release dance is not "
+            "functioning in normal operation, making the regression assertion vacuous"
         )
     finally:
         store_b.close()
@@ -494,3 +503,82 @@ def test_shared_fd_guard_close_unlocks_nothing_while_peer_lives(tmp_path):
         "while the peer guard still relies on them"
     )
     store_b.close()
+
+
+@pytest.mark.skipif(not wal_guard.supported(), reason="OFD locks unavailable")
+def test_release_never_unlocks_descriptor_rearmed_in_scan_window(tmp_path):
+    """Linda's v2.3a race, reproduced before any fix: release decides at
+    snapshot time but unlocks after releasing the lock.  A peer arm inside
+    the scan window re-locks the releaser's OWN still-open descriptors and
+    registers them — fd number AND identity both match, so the exclusivity
+    gate cannot reject them, and the unlock drops protection the peer just
+    registered.  Structural assertion: no unlock fcntl may target a
+    descriptor that a concurrent arm registered during the scan window.
+    Written against df6f4dd — expected RED until the live-accounting fix.
+    """
+    from hermes_lcm.store import MessageStore
+
+    db = tmp_path / "shared.db"
+    store_a = MessageStore(db)
+    store_a.append("s", {"role": "user", "content": "x"})
+
+    a_fds = set()
+    for _ident, (_s, _l, fds) in store_a._wal_lock_guard.items():
+        a_fds |= set(fds)
+    assert a_fds, "store A armed no descriptors — fixture broken"
+
+    spawned = {"done": False, "store_b": None}
+    orig_scan = wal_guard._scan_database_descriptors
+    orig_ofd = wal_guard._ofd_lock
+    unlock_calls = []
+
+    def spy_ofd(fd, lock_type, start, length, *, cmd=None):
+        if lock_type == wal_guard._F_UNLCK:
+            unlock_calls.append(fd)
+        return orig_ofd(fd, lock_type, start, length, cmd=cmd)
+
+    def interleaving_scan(db_path, *, on_match=None):
+        if on_match is not None and not spawned["done"]:
+            # Inside A's release scan window: B arms fully — scan, lock,
+            # register — before A's scan inspects any descriptor.  Because
+            # arms are process-wide, B locks A's own still-open fds too.
+            spawned["done"] = True
+            spawned["store_b"] = MessageStore(db)
+            spawned["store_b"].append("s", {"role": "user", "content": "y"})
+        return orig_scan(db_path, on_match=on_match)
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(wal_guard, "_scan_database_descriptors", interleaving_scan)
+    monkeypatch.setattr(wal_guard, "_ofd_lock", spy_ofd)
+    store_a.close()
+    monkeypatch.undo()
+
+    assert spawned["store_b"] is not None, "interleaving never fired — test is blind"
+    store_b = spawned["store_b"]
+    b_registered = set()
+    for _ident, (_s, _l, fds) in store_b._wal_lock_guard.items():
+        b_registered |= set(fds)
+    try:
+        # The race assertion: no descriptor B registered may be unlocked —
+        # its fresh protection is not A's to drop, however the snapshot read.
+        hit = sorted(fd for fd in unlock_calls if fd in b_registered)
+        assert not hit, (
+            f"release unlocked descriptors B registered during the scan window: {hit} — "
+            "the exclusivity decision did not read live accounting at action time"
+        )
+        # Positive control, independent of the interleaving: a control store on a
+        # second db must still perform the unlock dance on an ordinary close —
+        # otherwise the zero-hit assertion above is vacuous.
+        unlock_calls.clear()
+        monkeypatch = pytest.MonkeyPatch()
+        monkeypatch.setattr(wal_guard, "_ofd_lock", spy_ofd)
+        control = MessageStore(tmp_path / "control-race.db")
+        control.append("s", {"role": "user", "content": "c"})
+        control.close()
+        monkeypatch.undo()
+        assert unlock_calls, (
+            "control close performed no unlocks — the release dance is not "
+            "functioning in normal operation, making the race assertion vacuous"
+        )
+    finally:
+        store_b.close()
