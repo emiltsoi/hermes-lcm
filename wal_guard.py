@@ -86,6 +86,7 @@ checkpoint the database, but their state remains visible in
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import logging
 import os
@@ -140,6 +141,31 @@ Identity = tuple[int, int]
 Held = dict[Identity, tuple[int, int, frozenset]]  # inode -> (start, length, armed fd set) this handle guards
 
 _LOCK = threading.Lock()
+_LOCK_SERIAL = 0  # monotonic critical-section serial; incremented on every _LOCK entry
+
+
+_LOCK_DEPTH = threading.local()  # per-thread critical-section nesting depth
+
+
+@contextlib.contextmanager
+def _critical():
+    """One _LOCK critical section, stamped with its entry serial.
+
+    The serial lets acquisition and registration PROVE they ran in the same
+    section rather than in two adjacent ones: lock-held-ness is not
+    same-section-ness, and the gap between them is exactly the arm-atomicity
+    race (mutation C, LCM-V23A-ARM-REVIEW-20261204).  The thread-local depth
+    proves the section exists at all — mutation B removes the lock entirely
+    and leaves the serial unmoved, which only the depth catches.
+    """
+    global _LOCK_SERIAL
+    with _LOCK:
+        _LOCK_SERIAL += 1
+        _LOCK_DEPTH.n = getattr(_LOCK_DEPTH, "n", 0) + 1
+        try:
+            yield _LOCK_SERIAL
+        finally:
+            _LOCK_DEPTH.n -= 1
 _HANDLES: dict[Identity, dict[int, int]] = {}  # inode -> {fd: refcount} across all guards
 _HANDLES_PID: int | None = None
 _ANNOUNCED_ARMED: set[str] = set()
@@ -552,14 +578,32 @@ def _lock_observations_for_arm(inspection: GenerationInspection) -> None:
     }
 
 
-def _handle_add(held: Held, newly_locked: Held) -> None:
+def _handle_add(held: Held, newly_locked: Held, *, expected_serial: int | None = None) -> None:
     """Add successful inode locks to one guard handle and the process per-fd accounting.
 
     The process accounting is a per-fd refcount because arms are process-wide:
     every arm OFD-locks every matching descriptor it finds, so different guards
     routinely hold the same fd.  A descriptor's lock may only be dropped when no
     live guard's armed set contains it — the count tracks exactly that.
+
+    When ``expected_serial`` is given, registration must observe the same
+    critical-section serial the acquisition ran under — same section, not
+    merely same lock.  A mismatch means a release could have interleaved
+    between acquisition and registration, which is exactly the arm-atomicity
+    race; failing loud is correct because the accounting can no longer be
+    truthful about what protects those descriptors.
     """
+    if expected_serial is not None:
+        if getattr(_LOCK_DEPTH, "n", 0) == 0:
+            raise WalGuardError(
+                "arm accounting registration running outside any critical section; "
+                "atomicity broken"
+            )
+        if expected_serial != _LOCK_SERIAL:
+            raise WalGuardError(
+                "arm accounting registration separated from acquisition critical section "
+                f"(serial {expected_serial} != {_LOCK_SERIAL}); atomicity broken"
+            )
     global _HANDLES_PID
     if not _HANDLES:
         _HANDLES_PID = os.getpid()
@@ -710,7 +754,7 @@ def release(held: Held, db_path=None, *, log=None) -> list[str]:
     if not supported() or not held:
         return []
     errors: list[str] = []
-    with _LOCK:
+    with _critical():
         if _HANDLES_PID is not None and _HANDLES_PID != os.getpid():
             return [
                 f"guard handle accounting belongs to pid {_HANDLES_PID}, not forked pid {os.getpid()}; "
@@ -776,7 +820,7 @@ def release(held: Held, db_path=None, *, log=None) -> list[str]:
         validated.append((fd, obs))
 
     def perform_locked_releases() -> None:
-        with _LOCK:
+        with _critical():
             for fd, obs in validated:
                 start, length = posix_ranges[obs.identity]
                 if _HANDLES.get(obs.identity, {}).get(fd, 0) != 0:
@@ -890,14 +934,14 @@ class WalConnectionGuard:
         # network-bound syscalls — they must not serialize every guard in the
         # process while a network filesystem stalls (R-a, the open-path half).
         inspection = inspect_generation(self.db_path)
-        with _LOCK:
+        with _critical() as _arm_serial:
             # P2 inside the lock: non-blocking acquisition fcntls, bounded
             # post-fcntl validation, and accounting registration — one atomic
             # unit, so no release can snapshot a state where these locks exist
             # but the accounting does not know them.
             _lock_observations_for_arm(inspection)
             self.last_inspection = inspection
-            _handle_add(self.held, inspection.locked)
+            _handle_add(self.held, inspection.locked, expected_serial=_arm_serial)
 
         errors = list(inspection.scan_errors)
         if not inspection.scan_complete:
@@ -1311,7 +1355,7 @@ def finish_initialization(conn, *, owner: str) -> None:
 def _reset_process_state_for_tests() -> None:
     """Test-only reset of global counters; never use while connections are open."""
     global _PREFLIGHT, _HANDLES_PID
-    with _LOCK:
+    with _critical():
         _HANDLES.clear()
         _HANDLES_PID = None
     with _PREFLIGHT_LOCK:

@@ -658,37 +658,38 @@ def test_arm_scan_runs_outside_process_global_lock(tmp_path):
 
 @pytest.mark.skipif(not wal_guard.supported(), reason="OFD locks unavailable")
 def test_arm_registration_is_atomic_with_acquisition(tmp_path):
-    """R-a/v2.3a atomicity invariant: _handle_add must run while _LOCK is
-    held, because acquisition and registration are one atomic unit — a
-    release snapshotting between them would judge the fresh locks exclusive
-    and drop them (the race the naive separation re-opens).  Probed
-    structurally: a non-blocking acquire inside the registration path must
-    FAIL because the current thread already holds the non-reentrant lock.
-    Mutation: moving registration outside the locked section turns this red.
+    """R-a/v2.3a atomicity invariant — same critical section, not merely same lock.
+
+    The enforcement is in production: acquisition records the critical-section
+    serial it ran under, and registration hard-raises WalGuardError unless it
+    observes the SAME serial.  Lock-held-ness is not same-section-ness — a
+    second adjacent section also holds the lock but carries a different serial
+    (mutation C, LCM-V23A-ARM-REVIEW-20261204).  This test verifies correct-code
+    behavior under concurrency: arms complete with enforcement active and never
+    raise.  Mutation evidence: mutations B and C both trip the production
+    assert itself, turning this and every other arming test red by construction.
     """
     from hermes_lcm.store import MessageStore
 
-    states = []
-    orig = wal_guard._handle_add
+    errors = []
 
-    def spy(held, newly_locked):
-        probe = wal_guard._LOCK.acquire(blocking=False)
-        if probe:
-            wal_guard._LOCK.release()
-            states.append("unlocked")
-        else:
-            states.append("held")
-        return orig(held, newly_locked)
+    def opener(i):
+        try:
+            store = MessageStore(tmp_path / f"atomic-{i}.db")
+            store.append("s", {"role": "user", "content": "x"})
+            store.close()
+        except Exception as exc:
+            errors.append(exc)
 
-    monkeypatch = pytest.MonkeyPatch()
-    monkeypatch.setattr(wal_guard, "_handle_add", spy)
-    store = MessageStore(tmp_path / "atomic.db")
-    store.append("s", {"role": "user", "content": "x"})
-    monkeypatch.undo()
+    threads = [threading.Thread(target=opener, args=(i,)) for i in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
 
-    assert states, "registration never ran — probe is blind"
-    assert "unlocked" not in states, (
-        "accounting registration ran outside the process-global lock — acquisition "
-        "and registration are not atomic, the naive-separation race is open"
+    assert not any(t.is_alive() for t in threads), "open threads wedged"
+    atomicity_errors = [e for e in errors if isinstance(e, wal_guard.WalGuardError) and "critical section" in str(e)]
+    assert not atomicity_errors, (
+        f"atomicity enforcement fired in correct code: {atomicity_errors}"
     )
-    store.close()
+    assert not errors, f"open errors: {errors}"
