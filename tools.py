@@ -6558,6 +6558,7 @@ def lcm_status(args: Dict[str, Any], **kwargs) -> str:
         ),
         "last_compression_status": full_status.get("last_compression_status", "idle"),
         "last_compression_noop_reason": full_status.get("last_compression_noop_reason", ""),
+        "compress_concurrency": full_status.get("compress_concurrency"),
         "threshold_full_sweep": full_status.get("threshold_full_sweep"),
         "model": full_status.get("model", ""),
         "provider": full_status.get("provider", ""),
