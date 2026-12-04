@@ -344,6 +344,14 @@ def test_release_scan_runs_outside_process_global_lock(tmp_path):
     orig_scan_fn = wal_guard._scan_database_descriptors
 
     def instrumented_scan(db_path, *, on_match=None):
+        # Discriminating instrumentation: count only the release path's own scan.
+        # validate_match is a closure defined inside release() and unique to it —
+        # validation scans pass on_match=None, arms pass lock_match.  Counting all
+        # scan callers conflates inspect_generation's outside-lock validation scans
+        # with the release scan under test, and the test passes even with the defect
+        # reinstated (Linda's mutation A in LCM-V23A-REVIEW-20261204).
+        if getattr(on_match, "__name__", "") != "validate_match":
+            return orig_scan_fn(db_path, on_match=on_match)
         with state_lock:
             state["cur"] += 1
             state["entries"] += 1
