@@ -141,7 +141,6 @@ Identity = tuple[int, int]
 Held = dict[Identity, tuple[int, int, frozenset]]  # inode -> (start, length, armed fd set) this handle guards
 
 _LOCK = threading.Lock()
-_LOCK_SERIAL = 0  # monotonic critical-section serial; incremented on every _LOCK entry
 
 
 _LOCK_DEPTH = threading.local()  # per-thread critical-section nesting depth
@@ -149,21 +148,18 @@ _LOCK_DEPTH = threading.local()  # per-thread critical-section nesting depth
 
 @contextlib.contextmanager
 def _critical():
-    """One _LOCK critical section, stamped with its entry serial.
+    """One _LOCK critical section, tracked per-thread by depth.
 
-    The serial lets acquisition and registration PROVE they ran in the same
-    section rather than in two adjacent ones: lock-held-ness is not
-    same-section-ness, and the gap between them is exactly the arm-atomicity
-    race (mutation C, LCM-V23A-ARM-REVIEW-20261204).  The thread-local depth
-    proves the section exists at all — mutation B removes the lock entirely
-    and leaves the serial unmoved, which only the depth catches.
+    The depth lets the arm path enforce that acquisition+registration never
+    run outside a critical section (the B-shaped mutation).  No serial is
+    needed: same-section-ness is enforced by folding acquisition and
+    registration into one function — not by comparing stamps across a seam
+    that no longer exists (LCM-ATOMICITY-REVIEW-20261204).
     """
-    global _LOCK_SERIAL
     with _LOCK:
-        _LOCK_SERIAL += 1
         _LOCK_DEPTH.n = getattr(_LOCK_DEPTH, "n", 0) + 1
         try:
-            yield _LOCK_SERIAL
+            yield
         finally:
             _LOCK_DEPTH.n -= 1
 _HANDLES: dict[Identity, dict[int, int]] = {}  # inode -> {fd: refcount} across all guards
@@ -526,8 +522,26 @@ def inspect_generation(db_path) -> GenerationInspection:
     return inspection
 
 
-def _lock_observations_for_arm(inspection: GenerationInspection) -> None:
-    """OFD-lock the validated observations of a completed scan (arm phase P2).
+def _lock_observations_for_arm(inspection: GenerationInspection, held: Held) -> None:
+    """OFD-lock the validated observations of a completed scan AND register the
+    accounting — one function, one critical section it owns itself, no seam.
+
+    The critical section is managed INTERNALLY: acquisition and registration
+    cannot be separated without rewriting this function's structure, and no
+    call site can misplace them into different sections — the edit surface for
+    the arm-atomicity race is deleted rather than guarded.
+    """
+    if getattr(_LOCK_DEPTH, "n", 0) != 0:
+        raise WalGuardError(
+            "arm acquisition/registration must own its critical section; "
+            "re-entrant entry means the caller composes sections and the race window exists"
+        )
+    with _critical():
+        _lock_observations_for_arm_locked(inspection, held)
+
+
+def _lock_observations_for_arm_locked(inspection: GenerationInspection, held: Held) -> None:
+    """Inner body of :func:`_lock_observations_for_arm`, runs inside its section.
 
     MUST be called under ``_LOCK``: acquisition here and the accounting
     registration in ``_handle_add`` directly after form one atomic unit, so a
@@ -537,7 +551,18 @@ def _lock_observations_for_arm(inspection: GenerationInspection) -> None:
     blocking syscall inside is the bounded post-fcntl revalidation — a few
     matched descriptors, versus the hundreds the scan examines outside the
     lock (Option 1 of the v2.3a ruling).
+
+    The fold is the enforcement: a separate registration call can be misplaced
+    into its own critical section, and no serial check can catch that — the
+    caller passes the serial of the section it is already in, true by
+    construction.  Deleting the seam beats asserting across it
+    (LCM-ATOMICITY-REVIEW-20261204).
     """
+    if getattr(_LOCK_DEPTH, "n", 0) == 0:
+        raise WalGuardError(
+            "arm acquisition/registration running without any critical section; "
+            "atomicity broken by construction"
+        )
     locked: dict[Identity, list] = {}
     for suffix, observations in inspection.observed.items():
         if suffix == "":
@@ -576,9 +601,12 @@ def _lock_observations_for_arm(inspection: GenerationInspection) -> None:
     inspection.locked = {
         ident: (val[0], val[1], frozenset(val[2])) for ident, val in locked.items()
     }
+    # Registration is part of the same flow of control as acquisition — no
+    # separate call site exists for a future edit to relocate.
+    _handle_add(held, inspection.locked)
 
 
-def _handle_add(held: Held, newly_locked: Held, *, expected_serial: int | None = None) -> None:
+def _handle_add(held: Held, newly_locked: Held) -> None:
     """Add successful inode locks to one guard handle and the process per-fd accounting.
 
     The process accounting is a per-fd refcount because arms are process-wide:
@@ -586,24 +614,7 @@ def _handle_add(held: Held, newly_locked: Held, *, expected_serial: int | None =
     routinely hold the same fd.  A descriptor's lock may only be dropped when no
     live guard's armed set contains it — the count tracks exactly that.
 
-    When ``expected_serial`` is given, registration must observe the same
-    critical-section serial the acquisition ran under — same section, not
-    merely same lock.  A mismatch means a release could have interleaved
-    between acquisition and registration, which is exactly the arm-atomicity
-    race; failing loud is correct because the accounting can no longer be
-    truthful about what protects those descriptors.
     """
-    if expected_serial is not None:
-        if getattr(_LOCK_DEPTH, "n", 0) == 0:
-            raise WalGuardError(
-                "arm accounting registration running outside any critical section; "
-                "atomicity broken"
-            )
-        if expected_serial != _LOCK_SERIAL:
-            raise WalGuardError(
-                "arm accounting registration separated from acquisition critical section "
-                f"(serial {expected_serial} != {_LOCK_SERIAL}); atomicity broken"
-            )
     global _HANDLES_PID
     if not _HANDLES:
         _HANDLES_PID = os.getpid()
@@ -934,14 +945,12 @@ class WalConnectionGuard:
         # network-bound syscalls — they must not serialize every guard in the
         # process while a network filesystem stalls (R-a, the open-path half).
         inspection = inspect_generation(self.db_path)
-        with _critical() as _arm_serial:
-            # P2 inside the lock: non-blocking acquisition fcntls, bounded
-            # post-fcntl validation, and accounting registration — one atomic
-            # unit, so no release can snapshot a state where these locks exist
-            # but the accounting does not know them.
-            _lock_observations_for_arm(inspection)
-            self.last_inspection = inspection
-            _handle_add(self.held, inspection.locked, expected_serial=_arm_serial)
+        # P2: non-blocking acquisition fcntls, bounded post-fcntl validation,
+        # and accounting registration — one atomic unit inside the function's
+        # own critical section, so no release can snapshot a state where these
+        # locks exist but the accounting does not know them.
+        _lock_observations_for_arm(inspection, self.held)
+        self.last_inspection = inspection
 
         errors = list(inspection.scan_errors)
         if not inspection.scan_complete:

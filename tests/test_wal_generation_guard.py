@@ -671,6 +671,20 @@ def test_arm_registration_is_atomic_with_acquisition(tmp_path):
     """
     from hermes_lcm.store import MessageStore
 
+    # Structural pin, verified behaviorally: registration must be invoked from
+    # inside the folded acquisition function.  Any edit that re-introduces a
+    # seam — separate section, outside the lock, anywhere — relocates the call
+    # and is caught here regardless of the shape the edit takes.  This is the
+    # direct encoding of the construction invariant: the seam must not exist.
+    caller_frames = []
+    orig_handle_add = wal_guard._handle_add
+
+    def spy_handle_add(held, newly_locked):
+        caller_frames.append(sys._getframe(1).f_code.co_name)
+        return orig_handle_add(held, newly_locked)
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(wal_guard, "_handle_add", spy_handle_add)
     errors = []
 
     def opener(i):
@@ -686,6 +700,7 @@ def test_arm_registration_is_atomic_with_acquisition(tmp_path):
         t.start()
     for t in threads:
         t.join(timeout=30)
+    monkeypatch.undo()
 
     assert not any(t.is_alive() for t in threads), "open threads wedged"
     atomicity_errors = [e for e in errors if isinstance(e, wal_guard.WalGuardError) and "critical section" in str(e)]
@@ -693,3 +708,10 @@ def test_arm_registration_is_atomic_with_acquisition(tmp_path):
         f"atomicity enforcement fired in correct code: {atomicity_errors}"
     )
     assert not errors, f"open errors: {errors}"
+    assert caller_frames, "registration never ran — probe is blind"
+    wrong = [f for f in caller_frames if f != "_lock_observations_for_arm_locked"]
+    assert not wrong, (
+        f"accounting registration invoked from outside the folded acquisition "
+        f"function (callers: {sorted(set(caller_frames))}) — the acquisition/"
+        "registration seam exists, and with it the arm-atomicity race window"
+    )
