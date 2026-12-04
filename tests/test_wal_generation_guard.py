@@ -676,6 +676,9 @@ def test_arm_registration_is_atomic_with_acquisition(tmp_path):
     # seam — separate section, outside the lock, anywhere — relocates the call
     # and is caught here regardless of the shape the edit takes.  This is the
     # direct encoding of the construction invariant: the seam must not exist.
+    # Known false positive: the pin matches a function NAME — renaming
+    # _lock_observations_for_arm_locked goes red with no behavioural change.
+    # Fail-safe rather than fail-open (LCM-ATOMICITY-CLOSURE-VERDICT-20261204 §3.2).
     caller_frames = []
     orig_handle_add = wal_guard._handle_add
 
