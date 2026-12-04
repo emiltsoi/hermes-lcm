@@ -15,6 +15,9 @@ import sqlite3
 import subprocess
 import sys
 
+import threading
+import time
+
 import pytest
 
 from hermes_lcm import sqlite_util, wal_guard
@@ -310,3 +313,70 @@ class TestCompressConcurrencyProbe:
         assert snap == {"inflight": 0, "max_inflight": 0, "total_calls": 0}, (
             "engines built before the probe existed must still answer the snapshot"
         )
+
+
+
+@pytest.mark.skipif(not wal_guard.supported(), reason="OFD locks unavailable")
+def test_release_scan_runs_outside_process_global_lock(tmp_path):
+    """F2/v2.2 structural regression: concurrent closes must be able to be
+    inside the release path's fcntl operations simultaneously.
+
+    Before v2.2 the release scan/fstat/fcntl work ran under the process-global
+    _LOCK, so concurrent entries were impossible — exactly the serialization
+    that converts one stalled network-filesystem syscall into a process-wide
+    block.  Stores are pre-opened before measurement, so the only _ofd_lock
+    callers active during the close window are release's POSIX-restore/OFD-
+    unlock dance (close-time validation scans never fcntl).  The probe injects
+    a small delay window into _ofd_lock: that window can only overlap across
+    threads if the release work runs outside the lock.  Asserts structure
+    (max concurrent entries > 1), never wall time.
+    """
+    from hermes_lcm.store import MessageStore
+
+    stores = []
+    for i in range(6):
+        store = MessageStore(tmp_path / f"conc-{i}.db")
+        store.append("s", {"role": "user", "content": f"payload {i}"})
+        stores.append(store)
+
+    state = {"cur": 0, "max": 0, "entries": 0}
+    state_lock = threading.Lock()
+    orig = wal_guard._ofd_lock
+
+    def instrumented(*args, **kwargs):
+        with state_lock:
+            state["cur"] += 1
+            state["entries"] += 1
+            state["max"] = max(state["max"], state["cur"])
+        try:
+            time.sleep(0.02)  # overlap window: only exploitable outside the lock
+            return orig(*args, **kwargs)
+        finally:
+            with state_lock:
+                state["cur"] -= 1
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(wal_guard, "_ofd_lock", instrumented)
+    errors = []
+
+    def closer(store):
+        try:
+            store.close()
+        except Exception as exc:  # pragma: no cover - diagnostic
+            errors.append(exc)
+
+    threads = [threading.Thread(target=closer, args=(s,)) for s in stores]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+    monkeypatch.undo()
+
+    assert not any(t.is_alive() for t in threads), "close threads wedged"
+    assert not errors, f"close errors: {errors}"
+    assert state["entries"] > 0, "release never fcntls in this workload — probe is blind"
+    assert state["max"] > 1, (
+        f"release fcntl never overlapped across {len(stores)} concurrent closes "
+        f"(entries {state['entries']}, max concurrent {state['max']}) — release work is "
+        "serialized behind the process-global lock"
+    )

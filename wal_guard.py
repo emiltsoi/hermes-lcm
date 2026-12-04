@@ -699,51 +699,59 @@ def release(held: Held, db_path=None, *, log=None) -> list[str]:
         if not to_unlock:
             return []
 
-        def restore_then_unlock(fd: int, obs: DescriptorObservation) -> None:
-            rng = to_unlock.get(obs.identity)
-            if rng is None:
-                return
-            start, length = rng
-            if not _descriptor_still_matches(fd, obs):
-                errors.append(
-                    f"fd {obs.fd} inode {obs.identity}: descriptor changed before release; OFD lock left in place"
-                )
-                return
-            try:
-                posix_ok = _ofd_lock(fd, _F_RDLCK, start, length, cmd=_F_SETLK)
-            except OSError as exc:
-                errors.append(
-                    f"fd {obs.fd} inode {obs.identity}: POSIX re-lock error before OFD release: {exc}; OFD lock left in place"
-                )
-                return
-            if not posix_ok:
-                errors.append(
-                    f"fd {obs.fd} inode {obs.identity}: POSIX re-lock conflict before OFD release; OFD lock left in place"
-                )
-                return
-            if not _descriptor_still_matches(fd, obs):
-                errors.append(
-                    f"fd {obs.fd} inode {obs.identity}: descriptor changed during release; OFD lock left in place"
-                )
-                return
-            try:
-                _ofd_lock(fd, _F_UNLCK, start, length)
-            except OSError as exc:
-                errors.append(
-                    f"fd {obs.fd} inode {obs.identity}: OFD unlock failed after POSIX re-lock: {exc}"
-                )
-
-        if db_path is not None:
-            _observed, complete, scan_errors = _scan_database_descriptors(
-                db_path,
-                on_match=restore_then_unlock,
+    # Lock released.  Everything below runs on the exclusively-owned snapshot:
+    # to_unlock only ever receives idents whose refcount reached zero, so no
+    # other release can be processing them; the accounting that establishes
+    # that exclusivity is what the lock protects, and it is already done.
+    # The syscalls (fstat / directory scan / fcntl) are slow and potentially
+    # blocking on network filesystems — they must not run under the
+    # process-global lock, where one stalled syscall serializes every guard
+    # operation in the process (F2, LCM-PHASE1-RESPONSE-20261204).
+    def restore_then_unlock(fd: int, obs: DescriptorObservation) -> None:
+        rng = to_unlock.get(obs.identity)
+        if rng is None:
+            return
+        start, length = rng
+        if not _descriptor_still_matches(fd, obs):
+            errors.append(
+                f"fd {obs.fd} inode {obs.identity}: descriptor changed before release; OFD lock left in place"
             )
-            if not complete:
-                errors.append("release scan incomplete; unmatched OFD locks left in place: " + "; ".join(scan_errors[:3]))
-        else:
-            # Legacy callers supplied no path.  Refusing to guess is safer than
-            # scanning inode-only and locking an fd number after reuse.
-            errors.append("release requires db_path for pinned descriptor validation; OFD locks left in place")
+            return
+        try:
+            posix_ok = _ofd_lock(fd, _F_RDLCK, start, length, cmd=_F_SETLK)
+        except OSError as exc:
+            errors.append(
+                f"fd {obs.fd} inode {obs.identity}: POSIX re-lock error before OFD release: {exc}; OFD lock left in place"
+            )
+            return
+        if not posix_ok:
+            errors.append(
+                f"fd {obs.fd} inode {obs.identity}: POSIX re-lock conflict before OFD release; OFD lock left in place"
+            )
+            return
+        if not _descriptor_still_matches(fd, obs):
+            errors.append(
+                f"fd {obs.fd} inode {obs.identity}: descriptor changed during release; OFD lock left in place"
+            )
+            return
+        try:
+            _ofd_lock(fd, _F_UNLCK, start, length)
+        except OSError as exc:
+            errors.append(
+                f"fd {obs.fd} inode {obs.identity}: OFD unlock failed after POSIX re-lock: {exc}"
+            )
+
+    if db_path is not None:
+        _observed, complete, scan_errors = _scan_database_descriptors(
+            db_path,
+            on_match=restore_then_unlock,
+        )
+        if not complete:
+            errors.append("release scan incomplete; unmatched OFD locks left in place: " + "; ".join(scan_errors[:3]))
+    else:
+        # Legacy callers supplied no path.  Refusing to guess is safer than
+        # scanning inode-only and locking an fd number after reuse.
+        errors.append("release requires db_path for pinned descriptor validation; OFD locks left in place")
     if errors:
         for error in errors:
             log.error("WAL lock guard release degraded: %s", error)
