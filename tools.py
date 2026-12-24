@@ -3161,7 +3161,7 @@ def _lcm_grep_semantic(
         return payload
 
     if not bool(getattr(engine._config, "embeddings_enabled", False)):
-        return degraded("semantic retrieval is disabled")
+        return degraded("semantic retrieval is disabled: embeddings are off by design (embeddings_enabled is false; no embedding provider or model configured)")
 
     # role is a raw-message dimension; a summary vector has no single role, so
     # it cannot be enforced over embedded summaries. Rather than silently
@@ -4707,7 +4707,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     # Voyage's context chunk corpus resolves and embeds with its own model. --
     if run_summary or run_chunk:
         if not embeddings_enabled:
-            degraded_reasons.append("semantic retrieval is disabled")
+            degraded_reasons.append("semantic retrieval is disabled: embeddings are off by design (embeddings_enabled is false; no embedding provider or model configured)")
             if run_summary:
                 coverage["summary"] = "disabled"
             if run_chunk:
